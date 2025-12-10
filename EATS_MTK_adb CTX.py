@@ -1,0 +1,2161 @@
+# -*- coding: utf-8 -*-
+# @Time    : 2019/1/18 13:23
+# @Author  : Ethan
+# @FileName: tx_test.py
+"""add query, for sure the command ex completely
+    length is not very good for checking command
+    """
+
+from __future__ import division
+from openpyxl import load_workbook
+from parameters import IQ_IP, IQ_PORT, IQ_ROUT, EVM_AG, EVM_N, EVM_AC, EVM_AX, RL, IQ_IP_INTERFERE, IQ_PORT_INTERFERE, IQ_ROUT_INTERFERE, PATHLOSS_WANGTED, PATHLOSS_INTERFERE, DUT_IP, DUT_SSH_PORT, DUT_USERNAME, DUT_PASSWORD, \
+    DUT_COM, DUT_BAUDRATE, EXT1, EXT2, EXT3, ID_2G, ID_5G_LOW, ID_5G_HIGH, PHYID_2G, PHYID_5G_LOW, PHYID_5G_HIGH, LOG_ENABLE, CALI_2G, CALI_5G, \
+    AUTO_ADJUST_POWER, accuracy_limit_left, accuracy_limit_right, RX_PACKETS, RX_DYNAMIC, CALI_2G_POWER, CALI_5G_POWER, CALI_TSSI
+# from iq import IQxel
+import os
+import pyvisa
+# import paramiko
+# import serial
+import time
+from colorama import init, Fore, Style
+import csv
+import re
+import numpy as np
+from scipy.stats import linregress
+import logging
+logger = logging.getLogger()
+
+# GEN TIME
+now_time = time.strftime("%Y%m%d%H%M%S", time.localtime())
+# logger.debug(now_time)
+logger.setLevel(logging.DEBUG)  # logger的总开关，只有大于Debug的日志才能被logger对象处理
+
+# 第二步，创建一个handler，用于写入日志文件
+file_handler = logging.FileHandler('./log/log_' + now_time + '.txt', mode='w')
+file_handler.setLevel(logging.DEBUG)  # 输出到file的log等级的开关
+# 创建该handler的formatter
+file_handler.setFormatter(
+    logging.Formatter(
+        fmt='%(asctime)s - %(filename)s[line:%(lineno)d] - %(levelname)s: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S')
+)
+# 添加handler到logger中
+logger.addHandler(file_handler)
+
+# 第三步，创建一个handler，用于输出到控制台
+console_handler = logging.StreamHandler()
+if LOG_ENABLE == '1':
+    console_handler.setLevel(logging.DEBUG)  # 输出到控制台的log等级的开关
+else:
+    console_handler.setLevel(logging.INFO)  # 输出到控制台的log等级的开关
+# 创建该handler的formatter
+console_handler.setFormatter(
+    logging.Formatter(
+        fmt='%(asctime)s - %(levelname)s: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S')
+)
+logger.addHandler(console_handler)
+
+
+def __isset__(v):
+    try:
+        type(eval(v))
+    except:
+        return 0
+    else:
+        return 1
+
+
+class IQxel:
+    def __init__(self, ip, visaDLL=None, *args):
+        self.ip = ip
+        # self.visaDLL = 'C:\windows\system32\visa64.dll' if visaDLL is None else visaDLL
+        self.address = 'TCPIP0::%s::hislip0::INSTR' % self.ip
+        # self.resourceManager = visa.ResourceManager(self.visaDLL)
+        self.resourceManager = pyvisa.ResourceManager()
+        self.instance = self.resourceManager.open_resource(self.address)
+
+    def close(self):
+        if self.instance is not None:
+            self.resourceManager.close()
+            self.instance = None
+        else:
+            exit(1)
+
+    def __formats__(self, format_spec: object) -> object:
+        """
+        format the result
+        :param format_spec:
+        :return:
+        """
+        self.format_spec = format_spec
+        format_spec = float(format_spec)
+        format_spec = '{:.3f}'.format(format_spec)
+        return format_spec
+
+    def save_image(self, imagname, fmt):
+        """
+        if save image
+        :param imagname:
+        :param fmt:
+        :return:
+        """
+        assert fmt in ['jpg', 'png'], 'Invalid postfix of image'
+        logger.debug('MMEM:STOR:IMAG "%s.%s"' % (imagname, fmt))
+        self.instance.write('MMEM:STOR:IMAG "%s.%s"' % (imagname, fmt))
+
+    def reset(self):
+        self.instance.write('*RST')
+        self.instance.write('CLE:ALL')
+
+    @property
+    def read_idn(self):
+        idn = self.instance.query('*IDN?')
+        logger.debug(idn)
+        iq_model = idn.split(',')[1]
+        logger.debug(iq_model)
+        iq_model = iq_model[1]
+        logger.debug(iq_model)
+        IQ_PORT_model = IQ_PORT.isdigit()
+        logger.debug(IQ_PORT_model)
+        if iq_model == 'IQXEL' and IQ_PORT_model is True:
+            mw = ''
+        elif iq_model == 'IQXEL-M' and IQ_PORT_model is False:
+            mw = ''
+        elif iq_model == 'IQXEL-MW' and IQ_PORT_model is False:
+            mw = 'M'
+        elif iq_model == 'IQXEL-M2W' and IQ_PORT_model is False:
+            mw = ''
+        else:
+            mw = ''
+        logger.debug(mw)
+        return mw
+
+    def set_pathloss(self, pathloss):
+        """
+        set pathloss, needs to change to support to 8x8 or any path
+        2019-11-15 support for any path
+        :return:
+        """
+        pathloss_list = []
+        with open(pathloss) as f:
+            pathloss = csv.reader(f)
+            for path_loss in pathloss:
+                logger.debug(path_loss)
+                pathloss_list.append(path_loss)
+            # write pathloss to iq
+            rows = [row for row in pathloss_list]
+            path_num = len(rows[0]) - 1
+            for path in range(path_num):
+                logger.debug(path)
+                self.instance.write(
+                    'MEM:TABLE "' + str(path) + '"; MEM:TABLE:DEFINE "FREQ,LOSS"')
+                for path_loss in pathloss_list:
+                    channel = path_loss[0]
+                    pathloss = path_loss[path + 1]
+                    logger.debug(pathloss)
+                    self.instance.write('MEM:TABLE "' + str(path) + '";MEMory:TABLe:INSert:POINt %s MHz,%s' %
+                                        (channel, pathloss))
+                self.instance.write('MEMory:TABLe "' +
+                                    str(path) + '";MEMory:TABLe:STORe')
+
+    def use_pathloss(self, mw, chain):
+        self.instance.write('%sVSA%s;RFC:USE "%s",RF%s' %
+                            (mw, IQ_ROUT, chain, IQ_PORT))
+        self.instance.write('%sVSA%s;RFC:STAT  ON,RF%s' %
+                            (mw, IQ_ROUT, IQ_PORT))
+        self.instance.write('%sVSG%s;RFC:USE "%s",RF%s' %
+                            (mw, IQ_ROUT, chain, IQ_PORT))
+        self.instance.write('%sVSG%s;RFC:STAT  ON,RF%s' %
+                            (mw, IQ_ROUT, IQ_PORT))
+
+    def vsa(self, mw, mode, bw, rates, channel, target_power):
+        # print(mw, IQ_ROUT, IQ_PORT, IQ_ROUT)
+        self.instance.write('%sROUT%s;PORT:RES RF%s,VSA%s' %
+                            (mw, IQ_ROUT, IQ_PORT, IQ_ROUT))
+        self.instance.write('CHAN1;WIFI')
+        self.instance.write('VSA1;TRIG:SOUR VIDeo')
+        logger.debug(channel)
+        channels = int(channel) * 1000000
+        logger.debug(channels)
+        self.instance.write('%sVSA%s;FREQ:cent %s' %
+                            (mw, IQ_ROUT, str(channels)))
+        if RL == '1':
+            self.instance.query_ascii_values(
+                '%sVSA%s;RLEVel:AUTO;*wai;*opc?' % (mw, IQ_ROUT))
+        else:
+            rlevel = int(target_power) + 10
+            logger.debug(str(rlevel))
+            self.instance.query_ascii_values(
+                '%sVSA%s;RLEV %d;*wai;*opc?' % (mw, IQ_ROUT, rlevel))
+        if int(bw) > 80:
+            sampling_rate = 240000000
+        else:
+            sampling_rate = 160000000
+        self.instance.write('%sVSA%s;SRAT %d' % (mw, IQ_ROUT, sampling_rate))
+        if mode == '11b':
+            capture_time = (32 - float(rates) * 2) / 1000
+            standard = 'DSSS'
+            mask_limit = 'AUTO'
+        elif mode == '11g' or mode == '11a':
+            capture_time = (13.2 - float(rates) * 3 / 16) / 1000
+            # capture_time = 0.009
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        elif mode == '11n':
+            capture_time = (12.5 - float(rates) / 2) / 1000
+            # capture_time = 0.009
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        elif mode == '11ac':
+            # capture_time = (8 - float(rates) * 2 / 3) / 1000
+            capture_time = 0.005
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        elif mode == '11ax':
+            # capture_time = (9 - float(rates) * 2 / 3) / 1000
+            capture_time = 0.0025
+            standard = 'OFDM'
+            mask_limit = '11AX'
+        else:
+            capture_time = 0.01
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        if mode == '11a' and EVM_AG == '1':
+            channel_estimation = 'DATA'
+        elif mode == '11g' and EVM_AG == '1':
+            channel_estimation = 'DATA'
+        elif mode == '11n' and EVM_N == '1':
+            channel_estimation = 'DATA'
+        elif mode == '11ac' and EVM_AC == '1':
+            channel_estimation = 'DATA'
+        elif mode == '11ax' and EVM_AX == '1':
+            channel_estimation = 'DATA'
+        else:
+            channel_estimation = 'LTF'
+        capture_time = self.__formats__(capture_time)
+        logger.debug('Captime: ' + str(capture_time))
+        self.instance.write('CHAN1;WIFI;CONF:STAN %s' % standard)
+        self.instance.write('CHAN1;WIFI;CONF:OFDM:CEST %s' %
+                            channel_estimation)
+        self.instance.write('CHAN1;WIFI;CONF:SPEC:HLIM:TYPE %s' % mask_limit)
+        self.instance.write('VSA%s;CAPT:TIME %s' % (IQ_ROUT, capture_time))
+
+    # def analysis(self, mode, rates):
+    #     """
+    #     let iq get the data and analysis
+    #     :return:
+    #     """
+    #     self.instance.write('CHAN1')
+    #     self.instance.write('VSA%s ;init' % IQ_ROUT)
+    #     self.instance.write('WIFI')
+    #     status_pwr = self.instance.query_ascii_values('calc:pow 0, 2;*wai;*opc?')
+    #     logger.debug(status_pwr)
+    #     status_txq = self.instance.query_ascii_values('calc:txq 0, 2;*wai;*opc?')
+    #     logger.debug(status_txq)
+    #     status_ccdf = self.instance.query_ascii_values('calc:ccdf 0, 2;*wai;*opc?')
+    #     logger.debug(status_ccdf)
+    #     status_ramp = self.instance.query_ascii_values('calc:ramp 0, 2;*wai;*opc?')
+    #     logger.debug(status_ramp)
+    #     status_spec = self.instance.query_ascii_values('calc:spec 0, 2;*wai;*opc?')
+    #     logger.debug(status_spec)
+    #     status = 0
+    #     print(status_pwr,type(status_pwr),status_pwr[0],type(status_pwr[0]))
+    #     while status_pwr[0] != 1.0 or status_txq[0] != 1.0 or status_spec[0] != 1.0 or status_ramp[0] != 1.0 or \
+    #             status_ccdf[0] != 1.0:
+    #         status_pwr = self.instance.query_ascii_values('calc:pow 0, 2;*wai;*opc?')
+    #         logger.debug(status_pwr)
+    #         status_txq = self.instance.query_ascii_values('calc:txq 0, 2;*wai;*opc?')
+    #         logger.debug(status_txq)
+    #         status_ccdf = self.instance.query_ascii_values('calc:ccdf 0, 2;*wai;*opc?')
+    #         logger.debug(status_ccdf)
+    #         status_ramp = self.instance.query_ascii_values('calc:ramp 0, 2;*wai;*opc?')
+    #         logger.debug(status_ramp)
+    #         status_spec = self.instance.query_ascii_values('calc:spec 0, 2;*wai;*opc?')
+    #         logger.debug(status_spec)
+    #         status += 1
+    #         if status > 2:
+    #             logger.error('No capture data for segment!')
+    #             break
+    #     if mode == '11b':
+    #         wait_time = (32 - float(rates) * 2) / 10
+    #     elif mode == '11g' or mode == '11a':
+    #         wait_time = (13.2 - float(rates) * 3 / 16) / 10
+    #     elif mode == '11n':
+    #         wait_time = (12 - float(rates) * 10 / 7) / 10
+    #     elif mode == '11ac':
+    #         wait_time = (8 - float(rates) * 2 / 3) / 10
+    #     elif mode == '11ax':
+    #         wait_time = (9 - float(rates) * 2 / 3) / 10
+    #     else:
+    #         wait_time = 1
+    #     # wait_time = self.__formats__(wait_time)
+    #     time.sleep(wait_time)
+    #     logger.debug('wait...' + str(wait_time))
+
+    def analysis(self, mode, rates):
+        """
+        let iq get the data and analysis
+        :return:
+        """
+        self.instance.write(
+            'CHAN1;VSA%s ;init;WIFI;calc:pow 0, 2;calc:txq 0, 2;calc:ccdf 0, 2;calc:ramp 0, 2;calc:spec 0, 2;' % IQ_ROUT)
+        # self.instance.write('VSA%s ;init' % IQ_ROUT)
+        # self.instance.write('WIFI')
+        # status_pwr = self.instance.query_ascii_values('calc:pow 0, 2;*wai;*opc?')
+        # logger.debug(status_pwr)
+        # status_txq = self.instance.query_ascii_values('calc:txq 0, 2;*wai;*opc?')
+        # logger.debug(status_txq)
+        # status_ccdf = self.instance.query_ascii_values('calc:ccdf 0, 2;*wai;*opc?')
+        # logger.debug(status_ccdf)
+        # status_ramp = self.instance.query_ascii_values('calc:ramp 0, 2;*wai;*opc?')
+        # logger.debug(status_ramp)
+        # status_spec = self.instance.query_ascii_values('calc:spec 0, 2;*wai;*opc?')
+        # logger.debug(status_spec)
+        # status = 0
+        # print(status_pwr,type(status_pwr),status_pwr[0],type(status_pwr[0]))
+        # while status_pwr[0] != 1.0 or status_txq[0] != 1.0 or status_spec[0] != 1.0 or status_ramp[0] != 1.0 or \
+        #         status_ccdf[0] != 1.0:
+        #     status_pwr = self.instance.query_ascii_values('calc:pow 0, 2;*wai;*opc?')
+        #     logger.debug(status_pwr)
+        #     status_txq = self.instance.query_ascii_values('calc:txq 0, 2;*wai;*opc?')
+        #     logger.debug(status_txq)
+        #     status_ccdf = self.instance.query_ascii_values('calc:ccdf 0, 2;*wai;*opc?')
+        #     logger.debug(status_ccdf)
+        #     status_ramp = self.instance.query_ascii_values('calc:ramp 0, 2;*wai;*opc?')
+        #     logger.debug(status_ramp)
+        #     status_spec = self.instance.query_ascii_values('calc:spec 0, 2;*wai;*opc?')
+        #     logger.debug(status_spec)
+        #     status += 1
+        #     if status > 2:
+        #         logger.error('No capture data for segment!')
+        #         break
+        if mode == '11b':
+            wait_time = (32 - float(rates) * 2) / 10
+        elif mode == '11g' or mode == '11a':
+            wait_time = (13.2 - float(rates) * 3 / 16) / 10
+        elif mode == '11n':
+            wait_time = (12 - float(rates) * 10 / 7) / 10
+        elif mode == '11ac':
+            wait_time = (8 - float(rates) * 2 / 3) / 10
+        elif mode == '11ax':
+            wait_time = (9 - float(rates) * 2 / 3) / 10
+        else:
+            wait_time = 1
+        # wait_time = self.__formats__(wait_time)
+        wait_time = 5
+        time.sleep(wait_time)
+        logger.debug('wait...' + str(wait_time))
+
+    def get_power(self, stream, target_power, spec_pwr):
+        """
+        get power
+        :return:
+        """
+        data_pwr = self.instance.query_ascii_values(
+            'WIFI;FETC:SEGM:POW:SIGN%s:AVER?' % str(stream))
+        logger.debug(data_pwr)
+        if data_pwr[0] == 0.0:
+            avg_power = data_pwr[1]
+            logger.debug(avg_power)
+            avg_power = self.__formats__(avg_power)
+            delta_pwr = abs(float(avg_power) - float(target_power))
+            logger.debug(delta_pwr)
+            if float(delta_pwr) > float(spec_pwr):
+                logger.info('Power:               ' + Fore.RED +
+                            avg_power + Style.RESET_ALL + 'dBm')
+                result_pwr = 'Fail'
+            else:
+                logger.info('Power:               ' + Fore.BLUE +
+                            avg_power + Style.RESET_ALL + 'dBm')
+                result_pwr = 'Pass'
+        else:
+            logger.error('Error: ' + str(data_pwr[0]))
+            avg_power = 'NA'
+            result_pwr = 'NA'
+        return avg_power, result_pwr
+
+    def get_evm(self, mode, spec_evm, evm_margin):
+        """
+        get evm
+        :return:
+        """
+        if mode == '11b':
+            data_txq = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:TXQ:DSSS:AVER?')
+        else:
+            data_txq = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:TXQ:OFDM:AVER?')
+        if data_txq[0] == 0.0:
+            avg_evm = data_txq[1]
+            avg_evm = self.__formats__(avg_evm)
+            peak_evm = data_txq[2]
+            peak_evm = self.__formats__(peak_evm)
+            spec_evm = float(spec_evm) - float(evm_margin)
+            if float(avg_evm) > float(spec_evm):
+                logger.info('EVM:                 ' + Fore.RED +
+                            avg_evm + Style.RESET_ALL + 'dB')
+                result_evm = 'Fail'
+            else:
+                logger.info('EVM:                 ' + Fore.BLUE +
+                            avg_evm + Style.RESET_ALL + 'dB')
+                result_evm = 'Pass'
+            logger.info('EVM Peak:            ' + peak_evm + 'dB')
+        else:
+            logger.error('Error: ' + str(data_txq[0]))
+            avg_evm = 'NA'
+            result_evm = 'NA'
+        return avg_evm, result_evm
+
+    def get_ppm(self, mode, spec_symbol_clock_error):
+        """
+        get ppm
+        :return:
+        """
+        if mode == '11b':
+            data_txq = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:TXQ:DSSS:AVER?')
+        else:
+            data_txq = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:TXQ:OFDM:AVER?')
+        if data_txq[0] == 0.0:
+            if mode == '11b':
+                symbol_clock_error = data_txq[6]
+            else:
+                symbol_clock_error = data_txq[4]
+            symbol_clock_error = self.__formats__(symbol_clock_error)
+            if abs(float(symbol_clock_error)) > abs(float(spec_symbol_clock_error)):
+                logger.info('Symbol Clock Error:  ' + Fore.RED +
+                            symbol_clock_error + Style.RESET_ALL + 'ppm')
+                result_symbol_clock_error = 'Fail'
+            else:
+                logger.info('Symbol Clock Error:  ' + Fore.BLUE +
+                            symbol_clock_error + Style.RESET_ALL + 'ppm')
+                result_symbol_clock_error = 'Pass'
+        else:
+            logger.error('Error: ' + str(data_txq[0]))
+            symbol_clock_error = 'NA'
+            result_symbol_clock_error = 'NA'
+        return symbol_clock_error, result_symbol_clock_error
+
+    def get_lo_leakage(self, mode, spec_lo_leakage):
+        """
+        get LO leakage
+        :return:
+        """
+        if mode == '11b':
+            data_txq = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:TXQ:DSSS:AVER?')
+        else:
+            data_txq = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:TXQ:OFDM:AVER?')
+        if data_txq[0] == 0.0:
+            lo_leakage = data_txq[5]
+            lo_leakage = self.__formats__(lo_leakage)
+            # spec_lo_leakage = -15
+            if abs(float(lo_leakage)) < abs(float(spec_lo_leakage)):
+                logger.info('LO Leakage:          ' + Fore.RED +
+                            lo_leakage + Style.RESET_ALL + 'dB')
+                result_lo_leakage = 'Fail'
+            else:
+                logger.info('LO Leakage:          ' + Fore.BLUE +
+                            lo_leakage + Style.RESET_ALL + 'dB')
+                result_lo_leakage = 'Pass'
+        else:
+            logger.error('Error: ' + str(data_txq[0]))
+            lo_leakage = 'NA'
+            result_lo_leakage = 'NA'
+        return lo_leakage, result_lo_leakage
+
+    def get_mask(self, spec_mask):
+        """
+        get mask
+        :return:
+        """
+        data_mask = self.instance.query_ascii_values(
+            'WIFI;FETC:SEGM:SPEC:AVER:VIOL?')
+        if data_mask[0] == 0.0:
+            mask = data_mask[1]
+            mask = self.__formats__(mask)
+            # spec_mask = 5.12
+            if abs(float(mask)) > float(spec_mask):
+                logger.info('Mask:                ' + Fore.RED +
+                            mask + Style.RESET_ALL + '%')
+                result_mask = 'Fail'
+            else:
+                logger.info('Mask:                ' + Fore.BLUE +
+                            mask + Style.RESET_ALL + '%')
+                result_mask = 'Pass'
+        else:
+            logger.error('Error: ' + str(data_mask[0]))
+            mask = 'NA'
+            result_mask = 'NA'
+        return mask, result_mask
+
+    def get_obw(self, bw, spec_obw_20M, spec_obw_40M, spec_obw_80M, spec_obw_160M):
+        """
+        get obw
+        :return:
+        """
+        data_obw = self.instance.query_ascii_values(
+            'WIFI;FETC:SEGM:SPEC:AVER:OBW?')
+        if data_obw[0] == 0.0:
+            obw = data_obw[1]
+            obw = self.__formats__(obw)
+            obw = round(float(obw) / 1000000, 3)
+            if bw == '80':
+                spec_obw = spec_obw_80M
+            elif bw == '40':
+                spec_obw = spec_obw_40M
+            elif bw == '160':
+                spec_obw = spec_obw_160M
+            else:
+                spec_obw = spec_obw_20M
+            if obw > float(spec_obw):
+                logger.info('OBW:                 ' + Fore.RED +
+                            str(obw) + Style.RESET_ALL + 'MHz')
+                result_obw = 'Fail'
+            else:
+                logger.info('OBW:                 ' + Fore.BLUE +
+                            str(obw) + Style.RESET_ALL + 'MHz')
+                result_obw = 'Pass'
+        else:
+            logger.error('Error: ' + str(data_obw[0]))
+            obw = 'NA'
+            spec_obw = 'NA'
+            result_obw = 'NA'
+        return obw, spec_obw, result_obw
+
+    def get_flatness(self, mode):
+        """
+        get flatness
+        :return:
+        """
+        if mode == '11b':
+            flatness = 'NA'
+            spec_flatness = 'NA'
+            result_flatness = 'NA'
+            pass
+        else:
+            data_flatness = self.instance.query(
+                'WIFI;FETC:SEGM:OFDM:SFL:AVER:CHEC?')
+            if data_flatness[0] == '0':
+                flatness = data_flatness[0]
+                spec_flatness = 0
+                if int(flatness) == spec_flatness:
+                    logger.info('Flatness:            ' +
+                                Fore.BLUE + flatness + Style.RESET_ALL)
+                    result_flatness = 'Pass'
+                else:
+                    logger.info('Flatness:            ' +
+                                Fore.RED + flatness + Style.RESET_ALL)
+                    result_flatness = 'Fail'
+            else:
+                logger.error('Error: ' + str(data_flatness[0]))
+                flatness = 'NA'
+                spec_flatness = 'NA'
+                result_flatness = 'NA'
+        return flatness, spec_flatness, result_flatness
+
+    def get_ramp_time(self, mode):
+        if mode == '11b':
+            data_on_time = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:RAMP:ON:TRIS?')
+            time.sleep(0.2)
+            spec_ramp_on_time = 2.0
+            if data_on_time[0] == 0.0:
+                ramp_on_time = data_on_time[1]
+                ramp_on_time = float(ramp_on_time) * 1000000
+                ramp_on_time = self.__formats__(ramp_on_time)
+                if float(ramp_on_time) > spec_ramp_on_time:
+                    logger.info('Ramp On Time:        ' + Fore.RED +
+                                ramp_on_time + Style.RESET_ALL + 'us')
+                    result_ramp_on_time = 'Fail'
+                else:
+                    logger.info('Ramp On Time:        ' + Fore.BLUE +
+                                ramp_on_time + Style.RESET_ALL + 'us')
+                    result_ramp_on_time = 'Pass'
+            else:
+                logger.error('Error: ' + str(data_on_time[0]))
+                ramp_on_time = 'NA'
+                result_ramp_on_time = 'NA'
+            data_off_time = self.instance.query_ascii_values(
+                'WIFI;FETC:SEGM:RAMP:OFF:TRIS?')
+            time.sleep(0.2)
+            spec_ramp_off_time = 2.0
+            if data_off_time[0] == 0.0:
+                ramp_off_time = data_off_time[1]
+                ramp_off_time = float(ramp_off_time) * 1000000
+                ramp_off_time = self.__formats__(ramp_off_time)
+                if float(ramp_off_time) > spec_ramp_off_time:
+                    logger.info('Ramp Off Time:       ' + Fore.RED +
+                                ramp_off_time + Style.RESET_ALL + 'us')
+                    result_ramp_off_time = 'Fail'
+                else:
+                    logger.info('Ramp Off Time:       ' + Fore.BLUE +
+                                ramp_off_time + Style.RESET_ALL + 'us')
+                    result_ramp_off_time = 'Pass'
+            else:
+                logger.error('Error: ' + str(data_off_time[0]))
+                ramp_off_time = 'NA'
+                result_ramp_off_time = 'NA'
+        else:
+            ramp_on_time = result_ramp_on_time = ramp_off_time = result_ramp_off_time = 'NA'
+        return ramp_on_time, result_ramp_on_time, ramp_off_time, result_ramp_off_time
+
+    # for normal rx sensitivity test
+    def vsg(self, mw, mode, bw, rates, channel, rlevel):
+        # rint(mw, IQ_ROUT, IQ_PORT, IQ_ROUT)
+        self.instance.write('%sROUT%s;PORT:RES RF%s,VSG%s' %
+                            (mw, IQ_ROUT, IQ_PORT, IQ_ROUT))
+        self.instance.write('CHAN1;WIFI')
+        channels = int(channel) * 1000000
+        self.instance.write('%sVSG%s;FREQ:cent %d' % (mw, IQ_ROUT, channels))
+        if int(bw) > 80:
+            sampling_rate = 240000000
+        else:
+            sampling_rate = 160000000
+        self.instance.write('%sVSA%s;SRAT %d' % (mw, IQ_ROUT, sampling_rate))
+        # rlevel = start + loss
+        logger.debug(rlevel)
+        self.instance.write('%sVSG%s;POW:lev %d' % (mw, IQ_ROUT, rlevel))
+        self.instance.write('VSG1;POW:STAT ON')
+        self.instance.write('VSG1;MOD:STAT ON')
+        self.instance.write('VSG1;WAVE:EXEC OFF')
+        self.instance.write('VSG1;WLIS:COUN %d' % int(RX_PACKETS))
+        # wave = 'OFDM-6'
+        if mode == '11b' and rates == '1':
+            wave = 'DSSS-1'
+            vsg_delay = int(RX_PACKETS) / 100 + 5 - \
+                int(rates) * int(RX_PACKETS) / 1000
+        elif mode == '11b' and rates == '2':
+            wave = 'DSSS-2L'
+            vsg_delay = int(RX_PACKETS) / 100 - int(rates) * \
+                int(RX_PACKETS) / 1000
+        elif mode == '11b' and rates == '5_5':
+            rates = '5.5'
+            wave = 'CCK-5_5S'
+            vsg_delay = int(RX_PACKETS) / 100 - \
+                int(float(rates) * int(RX_PACKETS) / 1000)
+        elif mode == '11b' and rates == '11':
+            wave = 'CCK-11S'
+            vsg_delay = int(RX_PACKETS) / 100 - int(rates) * \
+                int(RX_PACKETS) / 1800
+        elif mode == '11g' or mode == '11a':
+            wave = 'OFDM-' + rates
+            vsg_delay = int(RX_PACKETS) / 100 - int(rates) * \
+                int(RX_PACKETS) / 6000
+        elif mode == '11n':
+            wave = 'HT' + bw + '_MCS' + rates
+            vsg_delay = int(RX_PACKETS) / 100 - int(rates) * \
+                int(RX_PACKETS) / 1000
+        elif mode == '11ac':
+            wave = '11AC_VHT' + bw + '_S1_MCS' + rates
+            vsg_delay = int(RX_PACKETS) / 100 - int(rates) * \
+                int(RX_PACKETS) / 1000
+        elif mode == '11ax':
+            wave = '11AX_HE' + bw + '_S1_MCS' + rates
+            vsg_delay = int(RX_PACKETS) / 100 - int(rates) * \
+                int(RX_PACKETS) / 1200
+        # logger.info(wave)
+        logger.info('Delay Time:' + str(vsg_delay))
+        self.instance.write('VSG1; WAVE:LOAD "/user/WiFi_%s.iqvsg"' % wave)
+        self.instance.write('VSG1 ;wave:exec off')
+        self.instance.write('WLIST:WSEG1:DATA "/user/WiFi_%s.iqvsg"' % wave)
+        self.instance.write('wlist:wseg1:save')
+        self.instance.write('WLIST:COUNT:ENABLE WSEG1')
+        self.instance.write('WAVE:EXEC ON, WSEG1')
+        time.sleep(vsg_delay)
+        self.instance.write('VSG1 ;WAVE:EXEC OFF')
+        self.instance.write('WLIST:COUNT:DISABLE WSEG1')
+
+    # # for LDPC
+    # def vsg(self, mw, mode, bw, rates, channel, rlevel):
+    #     # rint(mw, IQ_ROUT, IQ_PORT, IQ_ROUT)
+    #     self.instance.write('%sROUT%s;PORT:RES RF%s,VSG%s' % (mw, IQ_ROUT, IQ_PORT, IQ_ROUT))
+    #     self.instance.write('CHAN1;WIFI')
+    #     channels = int(channel) * 1000000
+    #     self.instance.write('%sVSG%s;FREQ:cent %d' % (mw, IQ_ROUT, channels))
+    #     if int(bw) > 80:
+    #         sampling_rate = 240000000
+    #     else:
+    #         sampling_rate = 160000000
+    #     self.instance.write('%sVSA%s;SRAT %d' % (mw, IQ_ROUT, sampling_rate))
+    #     # rlevel = start + loss
+    #     logger.debug(rlevel)
+    #     self.instance.write('%sVSG%s;POW:lev %d' % (mw, IQ_ROUT, rlevel))
+    #     self.instance.write('VSG1;POW:STAT ON')
+    #     self.instance.write('VSG1;MOD:STAT ON')
+    #     self.instance.write('VSG1;WAVE:EXEC OFF')
+    #     self.instance.write('VSG1;WLIS:COUN %d' % int(RX_PACKETS))
+    #     # wave = 'OFDM-6'
+    #     if mode == '11b' and rates == '1':
+    #         wave = 'CCK_1_Fs160'
+    #         vsg_delay = int(RX_PACKETS) / 100 + 5 - int(rates) * int(RX_PACKETS) / 1000
+    #     elif mode == '11b' and rates == '2':
+    #         wave = 'DSSS-2L'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(rates) * int(RX_PACKETS) / 1000
+    #     elif mode == '11b' and rates == '5.5':
+    #         wave = 'CCK-5_5S'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(float(rates) * int(RX_PACKETS) / 1000)
+    #     elif mode == '11b' and rates == '11':
+    #         wave = 'CCK_11_Fs160'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(rates) * int(RX_PACKETS) / 1800
+    #     elif mode == '11g' or mode == '11a':
+    #         wave = 'LEG' + rates + '_1500bytes_100us_Fs160'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(rates) * int(RX_PACKETS) / 6000
+    #     elif mode == '11n':
+    #         wave = 'MCS' + rates + '_HT' + bw + '_BCC_MM_LGI_1000bytes_PG100us_Fs160'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(rates) * int(RX_PACKETS) / 1000
+    #     elif mode == '11ac':
+    #         wave = 'MCS' + rates + '_NSS1_VHT' + bw + '_SGI_LDPC_MM_4000B_PG100us'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(rates) * int(RX_PACKETS) / 1000
+    #     elif mode == '11ax':
+    #         if rates == '0':
+    #             length = '1000'
+    #         else:
+    #             length = '4000'
+    #         wave = 'HE' + rates + '_NSS1_HE' + bw + '_LDPC_' + length + 'b_PG100us_CPLTF1_PE2'
+    #         vsg_delay = int(RX_PACKETS) / 100 - int(rates) * int(RX_PACKETS) / 1200
+    #     # logger.info(wave)
+    #     logger.info('Delay Time:' + str(vsg_delay))
+    #     self.instance.write('VSG1; WAVE:LOAD "/user/%s.iqvsg"' % wave)
+    #     self.instance.write('VSG1 ;wave:exec off')
+    #     self.instance.write('WLIST:WSEG1:DATA "/user/%s.iqvsg"' % wave)
+    #     self.instance.write('wlist:wseg1:save')
+    #     self.instance.write('WLIST:COUNT:ENABLE WSEG1')
+    #     self.instance.write('WAVE:EXEC ON, WSEG1')
+    #     time.sleep(vsg_delay)
+    #     self.instance.write('VSG1 ;WAVE:EXEC OFF')
+    #     self.instance.write('WLIST:COUNT:DISABLE WSEG1')
+
+    def vsg_aj(self, mw, mode, bw, rates, channel, rlevel):
+        self.instance.write(
+            '%sROUT%s;PORT:RES RF%s,VSG%s' % (mw, IQ_ROUT_INTERFERE, IQ_PORT_INTERFERE, IQ_ROUT_INTERFERE))
+        self.instance.write('CHAN1;WIFI')
+        if int(bw) == 20 and 2400 < int(channel) < 2440:
+            channel_aj = int(channel) + 25
+        elif int(bw) == 20 and 2440 < int(channel) < 2483.5:
+            channel_aj = int(channel) - 25
+        elif int(bw) == 40 and int(channel) == 2422:
+            channel_aj = int(channel) + 50
+        elif int(bw) == 40 and int(channel) == 2452:
+            channel_aj = int(channel) - 50
+        elif int(bw) == 20:
+            if 5100 < int(channel) < 5250 or 5500 <= int(channel) <= 5600 or 5745 <= int(channel) <= 5785:
+                channel_aj = int(channel) + 20
+            elif 5250 < int(channel) <= 5320 or 5600 < int(channel) < 5745 or 5785 < int(channel) <= 5825:
+                channel_aj = int(channel) - 20
+        elif int(bw) == 40:
+            if 5100 < int(channel) < 5250 or 5500 <= int(channel) <= 5600 or 5745 <= int(channel) <= 5785:
+                channel_aj = int(channel) + 40
+            elif 5250 < int(channel) <= 5320 or 5600 < int(channel) < 5745 or 5785 < int(channel) <= 5825:
+                channel_aj = int(channel) - 40
+        elif int(bw) == 80:
+            if 5100 < int(channel) < 5250 or 5500 <= int(channel) <= 5600:
+                channel_aj = int(channel) + 80
+            elif 5250 < int(channel) <= 5320 or 5600 < int(channel) < 5745 or 5745 < int(channel) <= 5825:
+                channel_aj = int(channel) - 80
+        elif int(bw) == 160:
+            if 5100 < int(channel) < 5500:
+                channel_aj = int(channel) + 160
+            elif 5500 < int(channel) <= 5825:
+                channel_aj = int(channel) - 160
+        else:
+            logger.info('Test Channel is not right! No adjacent channel!')
+            return False
+        channels = channel_aj * 1000000
+        self.instance.write('%sVSG%s;FREQ:cent %d' % (mw, IQ_ROUT, channels))
+        if int(bw) > 80:
+            sampling_rate = 240000000
+        else:
+            sampling_rate = 160000000
+        self.instance.write('%sVSA%s;SRAT %d' % (mw, IQ_ROUT, sampling_rate))
+        # rlevel = start + loss
+        logger.debug(rlevel)
+        self.instance.write('%sVSG%s;POW:lev %d' % (mw, IQ_ROUT, rlevel))
+        # wave = 'OFDM-6'
+        if mode == '11b' and rates == '1':
+            wave = 'DSSS-1'
+        elif mode == '11b' and rates == '2':
+            wave = 'DSSS-2L'
+        elif mode == '11b' and rates == '5.5':
+            wave = 'CCK-5_5S'
+        elif mode == '11b' and rates == '11':
+            wave = 'CCK-11S'
+        elif mode == '11g' or mode == '11a':
+            wave = 'OFDM-' + rates
+        elif mode == '11ng' or mode == '11na':
+            wave = 'HT' + bw + '_MCS' + rates
+        elif mode == '11ac':
+            wave = '11AC_VHT' + bw + '_S1_MCS' + rates
+        elif mode == '11ax':
+            wave = '11AX_HE' + bw + '_S1_HE' + rates
+        # logger.info(wave)
+        self.instance.write('VSG1; WAVE:LOAD "/user/WiFi_%s.iqvsg"' % wave)
+        self.instance.write('VSG1;WAVE:EXEC ON')
+        self.instance.write('VSG1;POW:STAT ON')
+        self.instance.write('VSG1;MOD:STAT ON')
+
+    def vsg_naj(self, mw, mode, bw, rates, channel, rlevel):
+        self.instance.write(
+            '%sROUT%s;PORT:RES RF%s,VSG%s' % (mw, IQ_ROUT_INTERFERE, IQ_PORT_INTERFERE, IQ_ROUT_INTERFERE))
+        self.instance.write('CHAN1;WIFI')
+        if int(bw) == 20 and 2400 < int(channel) <= 2422:
+            channel_naj = int(channel) + 50
+        elif int(bw) == 20 and 2462 <= int(channel) < 2483.5:
+            channel_naj = int(channel) - 50
+        elif int(bw) == 20:
+            if 5100 < int(channel) < 5250 or 5500 <= int(channel) <= 5600 or 5745 <= int(channel) <= 5785:
+                channel_naj = int(channel) + 40
+            elif 5250 < int(channel) <= 5320 or 5600 < int(channel) < 5745 or 5785 < int(channel) <= 5825:
+                channel_naj = int(channel) - 40
+        elif int(bw) == 40:
+            if 5100 < int(channel) < 5250 or 5500 <= int(channel) <= 5600 or 5745 <= int(channel) <= 5785:
+                channel_naj = int(channel) + 80
+            elif 5250 < int(channel) <= 5320 or 5600 < int(channel) < 5745 or 5785 < int(channel) <= 5825:
+                channel_naj = int(channel) - 80
+        elif int(bw) == 80:
+            if 5100 < int(channel) < 5250 or 5500 <= int(channel) <= 5600:
+                channel_naj = int(channel) + 160
+            elif 5250 < int(channel) <= 5320 or 5600 < int(channel) < 5745 or 5745 < int(channel) <= 5825:
+                channel_naj = int(channel) - 160
+        elif int(bw) == 160:
+            if 5100 < int(channel) < 5500:
+                channel_naj = int(channel) + 320
+            elif 5500 < int(channel) <= 5825:
+                channel_naj = int(channel) - 320
+        else:
+            logger.info('Test Channel is not right! No adjacent channel!')
+            return False
+        channels = channel_naj * 1000000
+        self.instance.write('%sVSG%s;FREQ:cent %d' % (mw, IQ_ROUT, channels))
+        if int(bw) > 80:
+            sampling_rate = 240000000
+        else:
+            sampling_rate = 160000000
+        self.instance.write('%sVSA%s;SRAT %d' % (mw, IQ_ROUT, sampling_rate))
+        # rlevel = start + loss
+        logger.debug(rlevel)
+        self.instance.write('%sVSG%s;POW:lev %d' % (mw, IQ_ROUT, rlevel))
+        # wave = 'OFDM-6'
+        if mode == '11b' and rates == '1':
+            wave = 'DSSS-1'
+        elif mode == '11b' and rates == '2':
+            wave = 'DSSS-2L'
+        elif mode == '11b' and rates == '5.5':
+            wave = 'CCK-5_5S'
+        elif mode == '11b' and rates == '11':
+            wave = 'CCK-11S'
+        elif mode == '11g' or mode == '11a':
+            wave = 'OFDM-' + rates
+        elif mode == '11ng' or mode == '11na':
+            wave = 'HT' + bw + '_MCS' + rates
+        elif mode == '11ac':
+            wave = '11AC_VHT' + bw + '_S1_MCS' + rates
+        elif mode == '11ax':
+            wave = '11AX_HE' + bw + '_S1_HE' + rates
+        # logger.info(wave)
+        self.instance.write('VSG1; WAVE:LOAD "/user/WiFi_%s.iqvsg"' % wave)
+        self.instance.write('VSG1;WAVE:EXEC ON')
+        self.instance.write('VSG1;POW:STAT ON')
+        self.instance.write('VSG1;MOD:STAT ON')
+
+    def vsg_off(self):
+        self.instance.write('VSG1 ;WAVE:EXEC OFF')
+
+    def mimo_port(self):
+        # reset port
+        self.instance.write('SYS;MROUT:DEL;SYS;MVSA:DEL;SYS;MVSG:DEL')
+        # reset settings
+        self.instance.write('WiFi;MRST')
+        # 2x2 mimo for 80M(JUST FOR IQXEL160)
+        self.instance.write(
+            'MVSA:DEF:ADD VSA1;MVSA:DEF:ADD VSA12;MROUT:DEF:ADD ROUT1;MROUT:DEF:ADD ROUT12')
+        self.instance.write(
+            'MROUT1;PORT:RES RF1,VSA11;MROUT2;PORT:RES RF2,VSA12')
+        # other
+        self.instance.write('AMOD?')
+
+    def vsa_mimo(self, mode, bw, rates, channel, target_power):
+        self.instance.write('CHAN1;WIFI')
+        self.instance.write('MVSAAL;TRIG:SOUR VIDeo')
+        logger.debug(channel)
+        channels = int(channel) * 1000000
+        logger.debug(channels)
+        self.instance.write('MVSAAL;FREQ:cent %s' % str(channels))
+        if RL == '1':
+            self.instance.write('MVSAAL;RLEVel:AUTO' % IQ_ROUT)
+        else:
+            rlevel = target_power + 12
+            logger.debug(str(rlevel))
+            self.instance.write('MVSAAL;RLEV %d;*wai;*opc?' % rlevel)
+        if int(bw) > 80:
+            sampling_rate = 240000000
+        else:
+            sampling_rate = 160000000
+        self.instance.write('MVSAAL;SRAT %d' % sampling_rate)
+        if mode == '11n':
+            capture_time = (12 - float(rates) * 10 / 7) / 1000
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        elif mode == '11ac':
+            capture_time = (8 - float(rates) * 2 / 3) / 1000
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        elif mode == '11ax':
+            capture_time = (9 - float(rates) * 2 / 3) / 1000
+            standard = 'OFDM'
+            mask_limit = '11AX'
+        else:
+            capture_time = 10
+            standard = 'OFDM'
+            mask_limit = 'AUTO'
+        if mode == '11n' and EVM_N == '1':
+            channel_estimation = 'DATA'
+        elif mode == '11ac' and EVM_AC == '1':
+            channel_estimation = 'DATA'
+        elif mode == '11ax' and EVM_AX == '1':
+            channel_estimation = 'DATA'
+        else:
+            channel_estimation = 'LTF'
+        logger.debug('Captime: ' + str(capture_time))
+        self.instance.write('CHAN1;WIFI;CONF:STAN %s' % standard)
+        self.instance.write('CHAN1;WIFI;CONF:OFDM:CEST %s' %
+                            channel_estimation)
+        self.instance.write('CHAN1;WIFI;CONF:SPEC:HLIM:TYPE %s' % mask_limit)
+        self.instance.write('MVSAALL;CAPT:TIME %s' % capture_time)
+
+    def analysis_mimo(self):
+        """
+        let iq get the data and analysis
+        :return:
+        """
+        logger.debug('MIMO')
+        self.instance.write('CHAN1')
+        self.instance.write(
+            'MVSAALL ;MVSGALL:INST:COUN 1;MVSAALL:INST:COUN 1;init')
+        self.instance.write('WIFI')
+        status_pwr = self.instance.write('calc:pow 0, 2;*wai;*opc?')
+        time.sleep(1)
+        status_txq = self.instance.write('calc:txq 0, 2;*wai;*opc?')
+        time.sleep(1)
+        status_ccdf = self.instance.write('calc:ccdf 0, 2;*wai;*opc?')
+        status_ramp = self.instance.write('calc:ramp 0, 2;*wai;*opc?')
+        status_spec = self.instance.write('calc:spec 0, 2;*wai;*opc?')
+        status = 0
+        while status_pwr != '1' or status_txq != '1' or status_spec != '1' or status_ramp != '1' or status_ccdf != '1':
+            status_pwr = self.instance.write('calc:pow 0, 2;*wai;*opc?')
+            time.sleep(1)
+            status_txq = self.instance.write('calc:txq 0, 2;*wai;*opc?')
+            time.sleep(1)
+            status_ccdf = self.instance.write('calc:ccdf 0, 2;*wai;*opc?')
+            status_ramp = self.instance.write('calc:ramp 0, 2;*wai;*opc?')
+            status_spec = self.instance.write('calc:spec 0, 2;*wai;*opc?')
+            logger.debug(status_pwr)
+            status += 1
+            if status > 2:
+                logger.error('No capture data for segment!')
+                break
+
+
+class DUT:
+    def __init__(self):
+        try:
+            os.popen('adb devices')
+        except:
+            print('...Connnection fail...')
+        else:
+            logger.info('...Connection suceess...')
+
+    def close(self):
+        os.popen('adb shell exit')
+
+    def init(self, str1, str2, str3):
+        self.__command__(str1)
+        time.sleep(1)
+        # logger.info('Wait for wifi up...')
+        self.__command__(str2)
+        self.__command__(str3)
+       
+    def __command__(self, cmd):
+        logger.info(cmd)
+        # result = os.popen('adb shell dmesg -c;' + cmd +'\n')
+        result = os.popen('adb shell ' + cmd +'\n')
+        r = result.readlines()
+        # for result in r:
+            # logger.debug(result)
+        return r
+
+    def debug_log(self):
+        if LOG_ENABLE == '1':
+            self.__command__(f'iwpriv {ID_2G} set Debug=3')
+            self.__command__(f'iwpriv {ID_5G_LOW} set Debug=3')
+
+    def reset_cali(self):
+        if CALI_2G == '1':
+            self.__command__(f'iwpriv {ID_2G} e2p 0=0\r\n')
+        elif CALI_5G == '1':
+            self.__command__(f'iwpriv {ID_5G_LOW} e2p 0=0\r\n')
+
+    def ate_start(self):
+        self.__command__(f'iwpriv {ID_2G} set ATE=ATESTART')
+        self.__command__(f'iwpriv {ID_5G_LOW} set ATE=ATESTART')
+
+    def tx_ppm(self, mode, rate, bw, chain):
+        if int(channel) < 5000:
+            band = ID_2G
+            phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            phyid = PHYID_5G_HIGH
+        self.__command__(f'iwpriv {band} set ATECTRLBANDIDX={phyid}')
+        # for TX
+        # self.__command__(f'iwpriv {band} set ATE=ATESTOP')
+        # self.__command__(f'iwpriv {band} set ATE=TXSTART')
+        self.__command__(f'iwpriv {band} set ATE=TXSTOP')
+        self.__command__(f'iwpriv {band} set ATE=TXREVERT')
+        time.sleep(3)
+        self.__command__(f'iwpriv {band} set ATEDA=00:11:22:33:44:55')
+        self.__command__(f'iwpriv {band} set ATESA=00:aa:bb:cc:dd:ee')
+        self.__command__(f'iwpriv {band} set ATEBSSID=00:11:22:33:44:55')
+        self.__command__(f'iwpriv {band} set ATEIPG=50')
+        # logger.debug(mode+rate+bw+chain)
+        # logger.debug(type(rate))
+        # logger.debug(rate_11ag)
+        # logger.debug(type(rate_11ag[7]))
+        rate = int(rate)
+        if mode == '11b' and float(rate) in rate_11b:
+            for value, item in enumerate(rate_11b):
+                if rate == item:
+                    rates = value
+                    modes = 0
+        elif int(rate) in rate_11ag:
+            for value, item in enumerate(rate_11ag):
+                if rate == item:
+                    rates = value
+                    modes = 1
+        elif mode == '11n':
+            rates = int(rate)
+            modes = 2
+        elif mode == '11ac':
+            rates = int(rate)
+            modes = 4
+        elif mode == '11ax':
+            rates = int(rate)
+            modes = 8
+        logger.debug(rates+modes)
+        self.__command__(f'iwpriv {band} set ATETXMODE={modes}')
+        self.__command__(f'iwpriv {band} set ATETXMCS={rates}')
+        if bw == '40':
+            bws = '1:1'
+            txlen = '1024'
+            # logger.info(channel)
+        elif bw == '20':
+            bws = '0'
+            txlen = '1024'
+        else:
+            bws = '2:2'
+            txlen = '4096'
+        self.__command__(f'iwpriv {band} set ATETXBW={bws}')
+        self.__command__(f'iwpriv {band} set ATETXGI=0')
+        default_offset = self.__command__(f'iwpriv {band} e2p 77')
+        logger.debug(default_offset)
+        logger.debug(type(default_offset))
+        default_offset = re.findall(':0x([a-zA-Z0-9]+)', str(default_offset))[0][-2:]
+        logger.debug(default_offset)
+        default_offset = bin(int(default_offset, 16))[-7:]
+        logger.debug(default_offset)
+        default_offset = int(default_offset,2)
+        self.__command__(f'iwpriv {band} set ATETXFREQOFFSET={default_offset}')
+        if mode == '11ax' and int(bw) >= 40:
+            self.__command__(f'iwpriv {band} set ATETXLDPC=1')
+        self.__command__(f'iwpriv {band} set ATETXLEN={txlen}')
+        if chain == '0':
+            chains = '1'
+        elif chain == '1':
+            chains = '2'
+        elif chain == '2':
+            chains = '4'
+        elif chain == '3':
+            chains = '8'
+        self.__command__(f'iwpriv {band} set ATETXANT={chains}')
+        self.__command__(f'iwpriv {band} set ATERXANT={chains}')
+        self.__command__(f'iwpriv {band} set ATETXCNT=1000000')
+        if int(channel) < 5000:
+            channels = '{:.0f}'.format((int(channel) - 2407) / 5)
+            channels = str(channels)
+        else:
+            channels = '{:.0f}'.format((int(channel) - 5000) / 5)
+            channels = str(channels)
+        logger.debug(channel)
+        # ATECHANNEL must be executed before TXPOW
+        self.__command__(f'iwpriv {band} set ATECHANNEL={channels}')
+        self.__command__(f'iwpriv {band} set ATE=TXCOMMIT')
+        self.__command__(f'iwpriv {band} set ATE=TXFRAME')
+        logger.info('TX COMMANDS DONE')
+        return default_offset
+
+    def adjust_ppm(self, ppm):
+        """
+        adjust ppm to 0
+        :param ppm:
+        :return:
+        """
+        if int(channel) < 5000:
+            band = ID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+        self.__command__(f'iwpriv {band} set ATETXFREQOFFSET={ppm}')
+
+        # default_offset = self.__command__(f'iwpriv {band} e2p 77')
+        # logger.debug(default_offset)
+        # default_offset = re.findall(':0x(.+)', default_offset)[0].strip()[-2:]
+        # logger.debug(default_offset)
+        # default_offset = bin(int(default_offset, 16))[-7:]
+        # logger.debug(default_offset)
+        # default_offset = int(default_offset,2)
+        # adjust_ppm = hex(int(default_offset) + int(ppm))
+        # logger.debug(adjust_ppm)
+        # adjust_ppm = adjust_ppm[-2:]
+        # logger.debug(adjust_ppm)
+        # self.__command__(f'iwpriv {band} set e2p 77={adjust_ppm}')
+        # xtal_comp = self.__command__(f'iwpriv {band} e2p 78')
+        # self.__command__(f'iwpriv {band} set e2p 78=0')
+    
+    def write_ppm(self, init_ppm):
+        if int(channel) < 5000:
+            band = ID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+        if int(init_ppm) >= 0:
+            contr_bit = 192
+        else:
+            contr_bit = 128
+        init_ppm = int(init_ppm)
+        offset = contr_bit + init_ppm
+        # offset = bin(int(init_ppm))[-6:]
+        # offset = re.findall('b(.+)', str(offset))[0]
+        # off_l = len(offset)
+        # add_s = 5 - off_l
+        # s = '0'
+        # for i in range(add_s):
+            # s += '0'
+        # offset_new = '1' + contr_bit + s + str(offset)
+        offset_new = hex(int(offset))
+        offset_new = re.sub('0x','',offset_new)
+        self.__command__(f'iwpriv {band} set e2p 78={offset_new}')
+
+    def e2p(self, address, value):
+        if int(channel) < 5000:
+            band = ID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+        self.__command__(f'iwpriv {band} e2p {address}={value}')
+
+    def bin_sync(self):
+        if int(channel) < 5000:
+            band = ID_2G
+            # phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            # phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            # phyid = PHYID_5G_HIGH
+        self.__command__(f'iwpriv {band} set bufferMode=2')
+        time.sleep(5)
+        self.__command__(f'ated -i {band} -c "sync eeprom all"')
+        # self.__command__(f'reboot')
+        time.sleep(10)
+        self.__command__(f'iwpriv {band} set bufferWriteBack=4')
+        time.sleep(5)
+        result = self.__command__(f'md5sum /mnt/vendor/nvcfg/e2p')
+        result = re.findall('(\w+) ', str(result))[0]
+        path = os.getcwd()
+        print(path)
+        os.popen(f'echo {result} >{path}\e2p.md5')
+        os.popen(f'adb push {path}\e2p.md5 /mnt/vendor/nvcfg\n')
+        time.sleep(5)
+        # self.__command__(f'reboot')
+
+    def tx(self, mode, rate, bw, chain):
+        if int(channel) < 5000:
+            band = ID_2G
+            phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            phyid = PHYID_5G_HIGH
+        # for TX
+        # self.__command__(f'iwpriv {band} set ATECTRLBANDIDX={phyid}')
+        # self.__command__(f'iwpriv {band} set ATE=ATESTOP')
+        # self.__command__(f'iwpriv {band} set ATE=TXSTART')
+        self.__command__(f'iwpriv {band} set ATE=TXSTOP')
+        self.__command__(f'iwpriv {band} set ATE=TXREVERT')
+        time.sleep(3)
+        self.__command__(f'iwpriv {band} set ATEDA=00:11:22:33:44:55')
+        self.__command__(f'iwpriv {band} set ATESA=00:aa:bb:cc:dd:ee')
+        self.__command__(f'iwpriv {band} set ATEBSSID=00:11:22:33:44:55')
+        self.__command__(f'iwpriv {band} set ATEIPG=50')
+        # logger.debug(mode+rate+bw+chain)
+        # logger.debug(type(rate))
+        # logger.debug(rate_11ag)
+        # logger.debug(type(rate_11ag[7]))
+        # rate = int(rate)
+        if rate == '5_5':
+            rate = '5.5'
+        if mode == '11b' and float(rate) in rate_11b:
+            for value, item in enumerate(rate_11b):
+                if float(rate) == item:
+                    rates = value
+                    modes = 0
+        elif mode == '11g' and int(rate) in rate_11ag:
+            for value, item in enumerate(rate_11ag):
+                if int(rate) == item:
+                    rates = value
+                    modes = 1
+        elif mode == '11a' and int(rate) in rate_11ag:
+            for value, item in enumerate(rate_11ag):
+                if int(rate) == item:
+                    rates = value
+                    modes = 1
+        # elif mode == '11n':
+        #     rates = int(rate)
+        #     modes = 2
+        elif mode == '11n' and int(rate) in rate_11n:
+            for value, item in enumerate(rate_11n):
+                if int(rate) == item:
+                    rates = value
+                    modes = 2
+        # elif mode == '11ac':
+        #     rates = int(rate)
+        #     modes = 4
+        elif mode == '11ac' and int(rate) in rate_11ac:
+            for value, item in enumerate(rate_11ac):
+                if int(rate) == item:
+                    rates = value
+                    modes = 4
+        # elif mode == '11ax':
+        #     rates = int(rate)
+        #     modes = 8
+        elif mode == '11ax' and int(rate) in rate_11ax:
+            for value, item in enumerate(rate_11ax):
+                if int(rate) == item:
+                    rates = value
+                    modes = 8
+        elif mode == '11n':
+            rates = int(rate)
+            modes = 2
+        elif mode == '11ac':
+            rates = int(rate)
+            modes = 4
+        elif mode == '11ax':
+            rates = int(rate)
+            modes = 8
+        logger.debug(str(rates)+str(modes))
+        self.__command__(f'iwpriv {band} set ATETXMODE={modes}')
+        self.__command__(f'iwpriv {band} set ATETXMCS={rates}')
+        if bw == '40':
+            bws = '1:1'
+            txlen = '1024'
+            # logger.info(channel)
+        elif bw == '20':
+            bws = '0'
+            txlen = '1024'
+        else:
+            bws = '2:2'
+            txlen = '4096'
+        self.__command__(f'iwpriv {band} set ATETXBW={bws}')
+        self.__command__(f'iwpriv {band} set ATETXGI=1')
+        if mode == '11ax' and int(bw) >= 40:
+            self.__command__(f'iwpriv {band} set ATETXLDPC=1')
+        self.__command__(f'iwpriv {band} set ATETXLEN={txlen}')
+        if chain == '0':
+            chains = '1'
+        elif chain == '1':
+            chains = '2'
+        elif chain == '2':
+            chains = '4'
+        elif chain == '3':
+            chains = '8'
+        self.__command__(f'iwpriv {band} set ATETXANT={chains}')
+        self.__command__(f'iwpriv {band} set ATERXANT={chains}')
+        self.__command__(f'iwpriv {band} set ATETXCNT=1000000')
+        # self.__command__(f'iwpriv {band} set ATETXFREQOFFSET=42')
+        if int(channel) < 5000:
+            channels = '{:.0f}'.format((int(channel) - 2407) / 5)
+            channels = str(channels)
+        else:
+            channels = '{:.0f}'.format((int(channel) - 5000) / 5)
+            channels = str(channels)
+        logger.debug(channels)
+        # ATECHANNEL must be executed before TXPOW
+        self.__command__(f'iwpriv {band} set ATECHANNEL={channels}')
+        self.__command__(f'iwpriv {band} set ATE=TXCOMMIT')
+        self.__command__(f'iwpriv {band} set ATE=TXFRAME')
+        # self.__command__(f'iwpriv {band} set ATESHOW=1')
+        logger.info('TX COMMANDS DONE')
+
+    def tx_off(self):
+        if int(channel) < 5000:
+            band = ID_2G
+            # phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            # phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            # phyid = PHYID_5G_HIGH
+        self.__command__(f'iwpriv {band} set ATE=TXSTOP')
+        # self.__command__(f'iwpriv {band} set ATE=ATESTOP')
+
+    # def get_paras(self):
+    #     # self.sn.read_until(b'#', timeout=1)
+    #     # self.__command__(b'hipriv.sh "vap0 set_tx_pow rf_reg_ctl 0"' + b'\n')
+    #     self.sn.read_until(b'#', timeout=1)
+    #     self.__command__(b'flash allhw' + b'\n')
+    #     command_result = self.sn.read_until(b'HW_WLAN1', timeout=2)
+    #     logger.debug(command_result)
+    #     command_result = re.search(b'HW_%s\w+=\w+', command_result)
+    #     logger.debug(command_result.group())
+    #     default_value = re.sub(
+    #         '^[0~9]', '', command_result.group().decode('ascii'))
+    #     logger.info('Default Value(HEX): ' + default_value)
+    #     return default_value
+
+    def adjust_power(self, gain):
+        if int(channel) < 5000:
+            band = ID_2G
+            # phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            # phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            # phyid = PHYID_5G_HIGH
+        self.__command__(f'iwpriv {band} set ATETXPOW0={gain}')
+        # 0~63,unit is 0.5dB, POWERCTRL=1 to make separately configureable
+        # self.__command__(f'iwpriv {band} set ATETXPOWERCTRL=1')
+        # self.__command__(f'iwpriv {band} set ATETXPOWE1=15')
+        # self.__command__(f'iwpriv {band} set ATETXPOWERCTRL=1')
+        # self.__command__(f'iwpriv {band} set ATETXPOWE2=15')
+        # self.__command__(f'iwpriv {band} set ATETXPOWERCTRL=1')
+        # self.__command__(f'iwpriv {band} set ATETXPOWE3=15')
+
+    def rx(self,mode, rate, bw, chain):
+        if int(channel) < 5000:
+            band = ID_2G
+            phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            phyid = PHYID_5G_HIGH
+        self.__command__(f'iwpriv {band} set ATECTRLBANDIDX={phyid}')
+        self.__command__(f'iwpriv {band} set ATE=RXSTOP')
+        self.__command__(f'iwpriv {band} set ATE=ATESTART')
+        time.sleep(3)
+        self.__command__(f'iwpriv {band} set ResetCounter=0')
+        self.__command__(f'iwpriv {band} set ResetCounter=0')
+        # self.__command__(f'iwpriv {band} set ATETXFREQOFFSET=42')
+        if bw == '40':
+            bws = '1:1'
+            # logger.info(channel)
+        elif bw == '20':
+            bws = '0'
+        else:
+            bws = '2:2'
+        self.__command__(f'iwpriv {band} set ATETXBW={bws}')
+        if chain == '0':
+            chains = '1'
+        elif chain == '1':
+            chains = '2'
+        elif chain == '2':
+            chains = '4'
+        elif chain == '3':
+            chains = '8'
+        self.__command__(f'iwpriv {band} set ATETXANT={chains}')
+        self.__command__(f'iwpriv {band} set ATERXANT={chains}')
+        logger.debug(rate)
+        if rate == '5_5':
+            rate = '5.5'
+        if mode == '11b' and float(rate) in rate_11b:
+            for value, item in enumerate(rate_11b):
+                if float(rate) == item:
+                    rates = value
+                    modes = 0
+        elif mode == '11g' and int(rate) in rate_11ag:
+            for value, item in enumerate(rate_11ag):
+                if int(rate) == item:
+                    rates = value
+                    modes = 1
+        elif mode == '11a' and int(rate) in rate_11ag:
+            for value, item in enumerate(rate_11ag):
+                if int(rate) == item:
+                    rates = value
+                    modes = 1
+        # elif mode == '11n':
+        #     rates = int(rate)
+        #     modes = 2
+        elif mode == '11n' and int(rate) in rate_11n:
+            for value, item in enumerate(rate_11n):
+                if int(rate) == item:
+                    rates = value
+                    modes = 2
+        # elif mode == '11ac':
+        #     rates = int(rate)
+        #     modes = 4
+        elif mode == '11ac' and int(rate) in rate_11ac:
+            for value, item in enumerate(rate_11ac):
+                if int(rate) == item:
+                    rates = value
+                    modes = 4
+        # elif mode == '11ax':
+        #     rates = int(rate)
+        #     modes = 8
+        elif mode == '11ax' and int(rate) in rate_11ax:
+            for value, item in enumerate(rate_11ax):
+                if int(rate) == item:
+                    rates = value
+                    modes = 8
+        self.__command__(f'iwpriv {band} set ATETXMODE={modes}')
+        self.__command__(f'iwpriv {band} set ATETXMCS={rates}')
+        if int(channel) < 5000:
+            channels = '{:.0f}'.format((int(channel) - 2407) / 5)
+        else:
+            channels = '{:.0f}'.format((int(channel) - 5000) / 5)
+        channels = str(channels)
+        logger.debug(channel)
+        self.__command__(f'iwpriv {band} set ATECHANNEL={channels}')
+        self.__command__(f'iwpriv {band} set ATE=RXFRAME')
+        logger.info('RX COMMANDS DONE')
+
+    # def get_statistics(self):
+    #     if int(channel) < 5000:
+    #         band = ID_2G
+    #         # phyid = PHYID_2G
+    #     elif int(channel) < 5500:
+    #         band = ID_5G_LOW
+    #         # phyid = PHYID_5G_LOW
+    #     else:
+    #         band = ID_5G_HIGH
+    #         # phyid = PHYID_5G_HIGH
+    #     result = self.__command__(f'iwpriv {band} stat')
+    #     logger.debug(result)
+    #     result = re.findall('Rx success\s+=\s+(\w+)', str(result))[0]
+    #     logger.debug(result)
+    #     rx_success = result
+    #     logger.debug(rx_success)
+    #     PER_value = float(int(RX_PACKETS) - int(rx_success)) / float(RX_PACKETS)
+    #     logger.info('Packets: ' + str(RX_PACKETS) + ' PER: ' + str(PER_value))
+    #     # self.sn.read_until(b'#', timeout=1)
+    #     self.__command__(f'iwpriv {band} set ResetCounter=0')
+    #     # self.sn.read_until(b'#', timeout=1)
+    #     # self.__command__(b'iwpriv %s set ResetCounter=0' % band.encode('ascii') + b'\n')
+    #     return PER_value
+
+    def get_statistics(self):
+        if int(channel) < 5000:
+            band = ID_2G
+            phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            phyid = PHYID_5G_HIGH
+        result = self.__command__(f'iwpriv {band} set ATERXSTAT={phyid};dmesg -c')
+        # logger.debug(result)
+        result = re.findall('all_mac_rx_ok_cnt : (\w+)', str(result))[0]
+        logger.debug(result)
+        rx_success = result
+        logger.debug(rx_success)
+        PER_value = float(int(RX_PACKETS) - int(rx_success)) / float(RX_PACKETS)
+        logger.info('Packets: ' + str(RX_PACKETS) + ' PER: ' + str(PER_value))
+        # self.sn.read_until(b'#', timeout=1)
+        self.__command__(f'iwpriv {band} set ATERXSTATRESET={phyid};dmesg -c')
+        # self.sn.read_until(b'#', timeout=1)
+        # self.__command__(b'iwpriv %s set ResetCounter=0' % band.encode('ascii') + b'\n')
+        return PER_value
+
+    def rx_off(self):
+        if int(channel) < 5000:
+            band = ID_2G
+            # phyid = PHYID_2G
+        elif int(channel) < 5500:
+            band = ID_5G_LOW
+            # phyid = PHYID_5G_LOW
+        else:
+            band = ID_5G_HIGH
+            # phyid = PHYID_5G_HIGH
+        self.__command__(f'iwpriv {band} set ATE=ATESTOP')
+
+    def tssi_on_detector(self,band):
+        if band == '5':
+            self.__command__(f'iwpriv {band} e2p 9AE=0')
+
+    def tssi_on_conf(self,band):
+        if band == '5':
+            self.__command__(f'iwpriv {band} e2p 197=15')
+            self.__command__(f'iwpriv {band} e2p 198=0D')
+    
+    def tssi_on_disComp(self,band):
+        if band == '5':
+            for i in range(3):
+                self.__command__(f'iwpriv {band} mac 830{i}C010=1')
+
+    def tssi_on_offset2zero(self,band):
+        if band == '5':
+            offset_addr_list = ['440','441','442','443','446','447','448','449','44C','44D','44E','44F','452','453','454','455',
+            '458','459','45A','45B','45E','45F','460','461','464','465','466','467','46A','46B','46C','46D','A1C','A1D','A1E',
+            'A1F','A22','A23','A24','A25','A28','A29','A2A','A2B','A2E','A2F','A30','A31','A34','A35','A36','A37','A3A','A3B',
+            'A3C','A3D','A40','A41','A42','A43','A46','A47','A48','A49']
+            for addr in offset_addr_list:
+                self.__command__(f'iwpriv {band} e2p {addr}=0')
+                addr_1 = hex(int(addr, 16) + 48)[-3:]
+                self.__command__(f'iwpriv {band} e2p {addr_1}=0')
+                addr_2 = hex(int(addr_1, 16) + 48)[-3:]
+                self.__command__(f'iwpriv {band} e2p {addr_2}=0')
+                addr_3 = hex(int(addr_2, 16) + 48)[-3:]
+                self.__command__(f'iwpriv {band} e2p {addr_3}=0')
+
+    def tssi_on_readdBv(self, band, chain):
+        if band == '5':
+            dbv = self.__command__(f'iwpriv {band} mac 830{chain}C770')
+            logger.debug(dbv)
+            dbv = re.search(']:(\w+)', dbv)[0][-3:]
+            logger.debug(dbv)
+            if int(dbv,16) > 2048:
+                v = int(dbv,16) - 4096
+            else:
+                v = int(dbv,16)/32
+        return dbv, v
+
+    def tssi_write_code(self,band, slope, intercept,slope_addr, intercept_addr):
+        if band == '5':
+            tssi_offset = bin(int(intercept,16))
+            if int(intercept,16) > 255:
+                tssi_offset_new = tssi_offset[:-4]
+                tssi_offset_s = tssi_offset[-4:-3]
+            else:
+                tssi_offset_new = tssi_offset
+                tssi_offset_s = 0
+            print(tssi_offset_new)
+            print(tssi_offset_s)
+            print(bin(int(slope,16)))
+            if int(tssi_offset_s) == 1:
+                tssi_slope_new = int(slope,16) + 128
+            else:
+                tssi_slope_new = int(slope,16)
+            tssi_slope_new = hex(tssi_slope_new)
+            print(tssi_slope_new)
+            tssi_offset_new = hex(int(tssi_offset_new,2))
+            print(tssi_offset_new)
+            self.__command__(f'iwpriv {band} e2p {slope_addr}={tssi_slope_new}')
+            self.__command__(f'iwpriv {band} e2p {intercept_addr}={tssi_offset_new}')
+            self.__command__(f'iwpriv {band} set bufferWriteBack=4')
+        return tssi_slope_new, tssi_offset_new
+
+
+if __name__ == '__main__':
+    init(autoreset=True)
+
+    directory_r = os.path.exists(r'./Result')
+    if directory_r is False:
+        os.makedirs('Result')
+
+    directory_l = os.path.exists(r'./log')
+    if directory_l is False:
+        os.makedirs('log')
+
+    # input sn
+    try:
+        Number = sys.argv[1]
+    except:
+        Number = input("SN:")
+    sn = "SN_" + Number
+
+    try:
+        filename = sys.argv[2]
+    except:
+        filename = 'TEST_FLOW.txt'
+
+    # define rate
+    # wifi1-?, wifi2-11b, wifi3-11ag,wifi4-11n, wifi5-11ac, wifi6-11ax
+    rate_11b = [1.0, 2.0, 5.5, 11.0]
+    rate_11ag = [6, 9, 12, 18, 24, 36, 48, 54]
+    rate_11n = [0, 1, 2, 3, 4, 5, 6, 7]
+    rate_11ac = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    rate_11ax = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] 
+
+    target_pwr_1M, target_pwr_2M, target_pwr_5_5M, target_pwr_11M, target_pwr_6M, target_pwr_9M, \
+        target_pwr_12M, target_pwr_18M, target_pwr_24M, target_pwr_36M, target_pwr_48M, target_pwr_54M, \
+        target_pwr_HT20_MCS0, target_pwr_HT20_MCS1, target_pwr_HT20_MCS2, \
+        target_pwr_HT20_MCS3, target_pwr_HT20_MCS4, target_pwr_HT20_MCS5, target_pwr_HT20_MCS6, \
+        target_pwr_HT20_MCS7, target_pwr_HT40_MCS0, target_pwr_HT40_MCS1, target_pwr_HT40_MCS2, \
+        target_pwr_HT40_MCS3, target_pwr_HT40_MCS4, target_pwr_HT40_MCS5, target_pwr_HT40_MCS6, \
+        target_pwr_HT40_MCS7, target_pwr_VHT20_MCS0, target_pwr_VHT20_MCS1, target_pwr_VHT20_MCS2, \
+        target_pwr_VHT20_MCS3, target_pwr_VHT20_MCS4, target_pwr_VHT20_MCS5, target_pwr_VHT20_MCS6, \
+        target_pwr_VHT20_MCS7, target_pwr_VHT20_MCS8, target_pwr_VHT40_MCS0, target_pwr_VHT40_MCS1, \
+        target_pwr_VHT40_MCS2, target_pwr_VHT40_MCS3, target_pwr_VHT40_MCS4, target_pwr_VHT40_MCS5, \
+        target_pwr_VHT40_MCS6, target_pwr_VHT40_MCS7, target_pwr_VHT40_MCS8, target_pwr_VHT40_MCS9, \
+        target_pwr_VHT80_MCS0, target_pwr_VHT80_MCS1, target_pwr_VHT80_MCS2, target_pwr_VHT80_MCS3, \
+        target_pwr_VHT80_MCS4, target_pwr_VHT80_MCS5, target_pwr_VHT80_MCS6, target_pwr_VHT80_MCS7, \
+        target_pwr_VHT80_MCS8, target_pwr_VHT80_MCS9, \
+        target_pwr_VHT160_MCS0, target_pwr_VHT160_MCS1, target_pwr_VHT160_MCS2, target_pwr_VHT160_MCS3, \
+        target_pwr_VHT160_MCS4, target_pwr_VHT160_MCS5, target_pwr_VHT160_MCS6, target_pwr_VHT160_MCS7, \
+        target_pwr_VHT160_MCS8, target_pwr_VHT160_MCS9, target_pwr_HE20_MCS0, target_pwr_HE20_MCS1, target_pwr_HE20_MCS2, \
+        target_pwr_HE20_MCS3, target_pwr_HE20_MCS4, target_pwr_HE20_MCS5, \
+        target_pwr_HE20_MCS6, target_pwr_HE20_MCS7, target_pwr_HE20_MCS8, target_pwr_HE20_MCS9, target_pwr_HE20_MCS10, \
+        target_pwr_HE20_MCS11, target_pwr_HE40_MCS0, target_pwr_HE40_MCS1, target_pwr_HE40_MCS2, target_pwr_HE40_MCS3, \
+        target_pwr_HE40_MCS4, target_pwr_HE40_MCS5, target_pwr_HE40_MCS6, target_pwr_HE40_MCS7, target_pwr_HE40_MCS8, \
+        target_pwr_HE40_MCS9, target_pwr_HE40_MCS10, target_pwr_HE40_MCS11, target_pwr_HE80_MCS0, target_pwr_HE80_MCS1, \
+        target_pwr_HE80_MCS2, target_pwr_HE80_MCS3, target_pwr_HE80_MCS4, target_pwr_HE80_MCS5, target_pwr_HE80_MCS6, \
+        target_pwr_HE80_MCS7, target_pwr_HE80_MCS8, target_pwr_HE80_MCS9, target_pwr_HE80_MCS10, target_pwr_HE80_MCS11, \
+        target_pwr_HE160_MCS0, target_pwr_HE160_MCS1, target_pwr_HE160_MCS2, target_pwr_HE160_MCS3, target_pwr_HE160_MCS4, \
+        target_pwr_HE160_MCS5, target_pwr_HE160_MCS6, target_pwr_HE160_MCS7, target_pwr_HE160_MCS8, target_pwr_HE160_MCS9, \
+        target_pwr_HE160_MCS10, target_pwr_HE160_MCS11 = [None] * 115
+
+    target_EVM_1M, target_EVM_2M, target_EVM_5_5M, target_EVM_11M, target_EVM_6M, target_EVM_9M, target_EVM_12M, \
+        target_EVM_18M, target_EVM_24M, target_EVM_36M, target_EVM_48M, target_EVM_54M, target_EVM_HT20_MCS0, \
+        target_EVM_HT20_MCS1, target_EVM_HT20_MCS2, target_EVM_HT20_MCS3, target_EVM_HT20_MCS4, target_EVM_HT20_MCS5, \
+        target_EVM_HT20_MCS6, target_EVM_HT20_MCS7, target_EVM_HT40_MCS0, target_EVM_HT40_MCS1, target_EVM_HT40_MCS2, \
+        target_EVM_HT40_MCS3, target_EVM_HT40_MCS4, target_EVM_HT40_MCS5, target_EVM_HT40_MCS6, target_EVM_HT40_MCS7, \
+        target_EVM_VHT20_MCS0, target_EVM_VHT20_MCS1, target_EVM_VHT20_MCS2, target_EVM_VHT20_MCS3, target_EVM_VHT20_MCS4, \
+        target_EVM_VHT20_MCS5, target_EVM_VHT20_MCS6, target_EVM_VHT20_MCS7, target_EVM_VHT20_MCS8, target_EVM_VHT40_MCS0, \
+        target_EVM_VHT40_MCS1, target_EVM_VHT40_MCS2, target_EVM_VHT40_MCS3, target_EVM_VHT40_MCS4, target_EVM_VHT40_MCS5, \
+        target_EVM_VHT40_MCS6, target_EVM_VHT40_MCS7, target_EVM_VHT40_MCS8, target_EVM_VHT40_MCS9, target_EVM_VHT80_MCS0, \
+        target_EVM_VHT80_MCS1, target_EVM_VHT80_MCS2, target_EVM_VHT80_MCS3, target_EVM_VHT80_MCS4, target_EVM_VHT80_MCS5, \
+        target_EVM_VHT80_MCS6, target_EVM_VHT80_MCS7, target_EVM_VHT80_MCS8, target_EVM_VHT80_MCS9, \
+        target_EVM_VHT160_MCS0, target_EVM_VHT160_MCS1, target_EVM_VHT160_MCS2, target_EVM_VHT160_MCS3, \
+        target_EVM_VHT160_MCS4, target_EVM_VHT160_MCS5, target_EVM_VHT160_MCS6, target_EVM_VHT160_MCS7, \
+        target_EVM_VHT160_MCS8, target_EVM_VHT160_MCS9, target_EVM_HE20_MCS0, target_EVM_HE20_MCS1, target_EVM_HE20_MCS2, \
+        target_EVM_HE20_MCS3, target_EVM_HE20_MCS4, target_EVM_HE20_MCS5, \
+        target_EVM_HE20_MCS6, target_EVM_HE20_MCS7, target_EVM_HE20_MCS8, target_EVM_HE20_MCS9, target_EVM_HE20_MCS10, \
+        target_EVM_HE20_MCS11, target_EVM_HE40_MCS0, target_EVM_HE40_MCS1, target_EVM_HE40_MCS2, target_EVM_HE40_MCS3, \
+        target_EVM_HE40_MCS4, target_EVM_HE40_MCS5, target_EVM_HE40_MCS6, target_EVM_HE40_MCS7, target_EVM_HE40_MCS8, \
+        target_EVM_HE40_MCS9, target_EVM_HE40_MCS10, target_EVM_HE40_MCS11, target_EVM_HE80_MCS0, target_EVM_HE80_MCS1, \
+        target_EVM_HE80_MCS2, target_EVM_HE80_MCS3, target_EVM_HE80_MCS4, target_EVM_HE80_MCS5, target_EVM_HE80_MCS6, \
+        target_EVM_HE80_MCS7, target_EVM_HE80_MCS8, target_EVM_HE80_MCS9, target_EVM_HE80_MCS10, target_EVM_HE80_MCS11, \
+        target_EVM_HE160_MCS0, target_EVM_HE160_MCS1, target_EVM_HE160_MCS2, target_EVM_HE160_MCS3, target_EVM_HE160_MCS4, \
+        target_EVM_HE160_MCS5, target_EVM_HE160_MCS6, target_EVM_HE160_MCS7, target_EVM_HE160_MCS8, target_EVM_HE160_MCS9, \
+        target_EVM_HE160_MCS10, target_EVM_HE160_MCS11 = [None] * 115
+
+    target_sens_1M, target_sens_2M, target_sens_5_5M, target_sens_11M, target_sens_6M, target_sens_9M, target_sens_12M, \
+        target_sens_18M, target_sens_24M, target_sens_36M, target_sens_48M, target_sens_54M, target_sens_HT20_MCS0, \
+        target_sens_HT20_MCS1, target_sens_HT20_MCS2, target_sens_HT20_MCS3, target_sens_HT20_MCS4, target_sens_HT20_MCS5, \
+        target_sens_HT20_MCS6, target_sens_HT20_MCS7, target_sens_HT40_MCS0, target_sens_HT40_MCS1, target_sens_HT40_MCS2, \
+        target_sens_HT40_MCS3, target_sens_HT40_MCS4, target_sens_HT40_MCS5, target_sens_HT40_MCS6, target_sens_HT40_MCS7, \
+        target_sens_VHT20_MCS0, target_sens_VHT20_MCS1, target_sens_VHT20_MCS2, target_sens_VHT20_MCS3, target_sens_VHT20_MCS4, \
+        target_sens_VHT20_MCS5, target_sens_VHT20_MCS6, target_sens_VHT20_MCS7, target_sens_VHT20_MCS8, target_sens_VHT40_MCS0, \
+        target_sens_VHT40_MCS1, target_sens_VHT40_MCS2, target_sens_VHT40_MCS3, target_sens_VHT40_MCS4, target_sens_VHT40_MCS5, \
+        target_sens_VHT40_MCS6, target_sens_VHT40_MCS7, target_sens_VHT40_MCS8, target_sens_VHT40_MCS9, target_sens_VHT80_MCS0, \
+        target_sens_VHT80_MCS1, target_sens_VHT80_MCS2, target_sens_VHT80_MCS3, target_sens_VHT80_MCS4, target_sens_VHT80_MCS5, \
+        target_sens_VHT80_MCS6, target_sens_VHT80_MCS7, target_sens_VHT80_MCS8, target_sens_VHT80_MCS9, \
+        target_sens_VHT160_MCS0, target_sens_VHT160_MCS1, target_sens_VHT160_MCS2, target_sens_VHT160_MCS3, \
+        target_sens_VHT160_MCS4, target_sens_VHT160_MCS5, target_sens_VHT160_MCS6, target_sens_VHT160_MCS7, \
+        target_sens_VHT160_MCS8, target_sens_VHT160_MCS9, target_sens_HE20_MCS0, target_sens_HE20_MCS1, target_sens_HE20_MCS2, \
+        target_sens_HE20_MCS3, target_sens_HE20_MCS4, target_sens_HE20_MCS5, \
+        target_sens_HE20_MCS6, target_sens_HE20_MCS7, target_sens_HE20_MCS8, target_sens_HE20_MCS9, target_sens_HE20_MCS10, \
+        target_sens_HE20_MCS11, target_sens_HE40_MCS0, target_sens_HE40_MCS1, target_sens_HE40_MCS2, target_sens_HE40_MCS3, \
+        target_sens_HE40_MCS4, target_sens_HE40_MCS5, target_sens_HE40_MCS6, target_sens_HE40_MCS7, target_sens_HE40_MCS8, \
+        target_sens_HE40_MCS9, target_sens_HE40_MCS10, target_sens_HE40_MCS11, target_sens_HE80_MCS0, target_sens_HE80_MCS1, \
+        target_sens_HE80_MCS2, target_sens_HE80_MCS3, target_sens_HE80_MCS4, target_sens_HE80_MCS5, target_sens_HE80_MCS6, \
+        target_sens_HE80_MCS7, target_sens_HE80_MCS8, target_sens_HE80_MCS9, target_sens_HE80_MCS10, target_sens_HE80_MCS11, \
+        target_sens_HE160_MCS0, target_sens_HE160_MCS1, target_sens_HE160_MCS2, target_sens_HE160_MCS3, target_sens_HE160_MCS4, \
+        target_sens_HE160_MCS5, target_sens_HE160_MCS6, target_sens_HE160_MCS7, target_sens_HE160_MCS8, target_sens_HE160_MCS9, \
+        target_sens_HE160_MCS10, target_sens_HE160_MCS11 = [None] * 115
+
+    target_MAX_1M, target_MAX_2M, target_MAX_5_5M, target_MAX_11M, target_MAX_6M, target_MAX_9M, target_MAX_12M, \
+        target_MAX_18M, target_MAX_24M, target_MAX_36M, target_MAX_48M, target_MAX_54M, target_MAX_HT20_MCS0, \
+        target_MAX_HT20_MCS1, target_MAX_HT20_MCS2, target_MAX_HT20_MCS3, target_MAX_HT20_MCS4, target_MAX_HT20_MCS5, \
+        target_MAX_HT20_MCS6, target_MAX_HT20_MCS7, target_MAX_HT40_MCS0, target_MAX_HT40_MCS1, target_MAX_HT40_MCS2, \
+        target_MAX_HT40_MCS3, target_MAX_HT40_MCS4, target_MAX_HT40_MCS5, target_MAX_HT40_MCS6, target_MAX_HT40_MCS7, \
+        target_MAX_VHT20_MCS0, target_MAX_VHT20_MCS1, target_MAX_VHT20_MCS2, target_MAX_VHT20_MCS3, target_MAX_VHT20_MCS4, \
+        target_MAX_VHT20_MCS5, target_MAX_VHT20_MCS6, target_MAX_VHT20_MCS7, target_MAX_VHT20_MCS8, target_MAX_VHT40_MCS0, \
+        target_MAX_VHT40_MCS1, target_MAX_VHT40_MCS2, target_MAX_VHT40_MCS3, target_MAX_VHT40_MCS4, target_MAX_VHT40_MCS5, \
+        target_MAX_VHT40_MCS6, target_MAX_VHT40_MCS7, target_MAX_VHT40_MCS8, target_MAX_VHT40_MCS9, target_MAX_VHT80_MCS0, \
+        target_MAX_VHT80_MCS1, target_MAX_VHT80_MCS2, target_MAX_VHT80_MCS3, target_MAX_VHT80_MCS4, target_MAX_VHT80_MCS5, \
+        target_MAX_VHT80_MCS6, target_MAX_VHT80_MCS7, target_MAX_VHT80_MCS8, target_MAX_VHT80_MCS9, \
+        target_MAX_VHT160_MCS0, target_MAX_VHT160_MCS1, target_MAX_VHT160_MCS2, target_MAX_VHT160_MCS3, \
+        target_MAX_VHT160_MCS4, target_MAX_VHT160_MCS5, target_MAX_VHT160_MCS6, target_MAX_VHT160_MCS7, \
+        target_MAX_VHT160_MCS8, target_MAX_VHT160_MCS9, target_MAX_HE20_MCS0, target_MAX_HE20_MCS1, target_MAX_HE20_MCS2, \
+        target_MAX_HE20_MCS3, target_MAX_HE20_MCS4, target_MAX_HE20_MCS5, \
+        target_MAX_HE20_MCS6, target_MAX_HE20_MCS7, target_MAX_HE20_MCS8, target_MAX_HE20_MCS9, target_MAX_HE20_MCS10, \
+        target_MAX_HE20_MCS11, target_MAX_HE40_MCS0, target_MAX_HE40_MCS1, target_MAX_HE40_MCS2, target_MAX_HE40_MCS3, \
+        target_MAX_HE40_MCS4, target_MAX_HE40_MCS5, target_MAX_HE40_MCS6, target_MAX_HE40_MCS7, target_MAX_HE40_MCS8, \
+        target_MAX_HE40_MCS9, target_MAX_HE40_MCS10, target_MAX_HE40_MCS11, target_MAX_HE80_MCS0, target_MAX_HE80_MCS1, \
+        target_MAX_HE80_MCS2, target_MAX_HE80_MCS3, target_MAX_HE80_MCS4, target_MAX_HE80_MCS5, target_MAX_HE80_MCS6, \
+        target_MAX_HE80_MCS7, target_MAX_HE80_MCS8, target_MAX_HE80_MCS9, target_MAX_HE80_MCS10, target_MAX_HE80_MCS11, \
+        target_MAX_HE160_MCS0, target_MAX_HE160_MCS1, target_MAX_HE160_MCS2, target_MAX_HE160_MCS3, target_MAX_HE160_MCS4, \
+        target_MAX_HE160_MCS5, target_MAX_HE160_MCS6, target_MAX_HE160_MCS7, target_MAX_HE160_MCS8, target_MAX_HE160_MCS9, \
+        target_MAX_HE160_MCS10, target_MAX_HE160_MCS11 = [None] * 115
+
+    target_aj_1M, target_aj_2M, target_aj_5_5M, target_aj_11M, target_aj_6M, target_aj_9M, target_aj_12M, \
+        target_aj_18M, target_aj_24M, target_aj_36M, target_aj_48M, target_aj_54M, target_aj_HT20_MCS0, \
+        target_aj_HT20_MCS1, target_aj_HT20_MCS2, target_aj_HT20_MCS3, target_aj_HT20_MCS4, target_aj_HT20_MCS5, \
+        target_aj_HT20_MCS6, target_aj_HT20_MCS7, target_aj_HT40_MCS0, target_aj_HT40_MCS1, target_aj_HT40_MCS2, \
+        target_aj_HT40_MCS3, target_aj_HT40_MCS4, target_aj_HT40_MCS5, target_aj_HT40_MCS6, target_aj_HT40_MCS7, \
+        target_aj_VHT20_MCS0, target_aj_VHT20_MCS1, target_aj_VHT20_MCS2, target_aj_VHT20_MCS3, target_aj_VHT20_MCS4, \
+        target_aj_VHT20_MCS5, target_aj_VHT20_MCS6, target_aj_VHT20_MCS7, target_aj_VHT20_MCS8, target_aj_VHT40_MCS0, \
+        target_aj_VHT40_MCS1, target_aj_VHT40_MCS2, target_aj_VHT40_MCS3, target_aj_VHT40_MCS4, target_aj_VHT40_MCS5, \
+        target_aj_VHT40_MCS6, target_aj_VHT40_MCS7, target_aj_VHT40_MCS8, target_aj_VHT40_MCS9, target_aj_VHT80_MCS0, \
+        target_aj_VHT80_MCS1, target_aj_VHT80_MCS2, target_aj_VHT80_MCS3, target_aj_VHT80_MCS4, target_aj_VHT80_MCS5, \
+        target_aj_VHT80_MCS6, target_aj_VHT80_MCS7, target_aj_VHT80_MCS8, target_aj_VHT80_MCS9, \
+        target_aj_VHT160_MCS0, target_aj_VHT160_MCS1, target_aj_VHT160_MCS2, target_aj_VHT160_MCS3, \
+        target_aj_VHT160_MCS4, target_aj_VHT160_MCS5, target_aj_VHT160_MCS6, target_aj_VHT160_MCS7, \
+        target_aj_VHT160_MCS8, target_aj_VHT160_MCS9, target_aj_HE20_MCS0, target_aj_HE20_MCS1, target_aj_HE20_MCS2, \
+        target_aj_HE20_MCS3, target_aj_HE20_MCS4, target_aj_HE20_MCS5, \
+        target_aj_HE20_MCS6, target_aj_HE20_MCS7, target_aj_HE20_MCS8, target_aj_HE20_MCS9, target_aj_HE20_MCS10, \
+        target_aj_HE20_MCS11, target_aj_HE40_MCS0, target_aj_HE40_MCS1, target_aj_HE40_MCS2, target_aj_HE40_MCS3, \
+        target_aj_HE40_MCS4, target_aj_HE40_MCS5, target_aj_HE40_MCS6, target_aj_HE40_MCS7, target_aj_HE40_MCS8, \
+        target_aj_HE40_MCS9, target_aj_HE40_MCS10, target_aj_HE40_MCS11, target_aj_HE80_MCS0, target_aj_HE80_MCS1, \
+        target_aj_HE80_MCS2, target_aj_HE80_MCS3, target_aj_HE80_MCS4, target_aj_HE80_MCS5, target_aj_HE80_MCS6, \
+        target_aj_HE80_MCS7, target_aj_HE80_MCS8, target_aj_HE80_MCS9, target_aj_HE80_MCS10, target_aj_HE80_MCS11, \
+        target_aj_HE160_MCS0, target_aj_HE160_MCS1, target_aj_HE160_MCS2, target_aj_HE160_MCS3, target_aj_HE160_MCS4, \
+        target_aj_HE160_MCS5, target_aj_HE160_MCS6, target_aj_HE160_MCS7, target_aj_HE160_MCS8, target_aj_HE160_MCS9, \
+        target_aj_HE160_MCS10, target_aj_HE160_MCS11 = [None] * 115
+
+    target_naj_1M, target_naj_2M, target_naj_5_5M, target_naj_11M, target_naj_6M, target_naj_9M, target_naj_12M, \
+        target_naj_18M, target_naj_24M, target_naj_36M, target_naj_48M, target_naj_54M, target_naj_HT20_MCS0, \
+        target_naj_HT20_MCS1, target_naj_HT20_MCS2, target_naj_HT20_MCS3, target_naj_HT20_MCS4, target_naj_HT20_MCS5, \
+        target_naj_HT20_MCS6, target_naj_HT20_MCS7, target_naj_HT40_MCS0, target_naj_HT40_MCS1, target_naj_HT40_MCS2, \
+        target_naj_HT40_MCS3, target_naj_HT40_MCS4, target_naj_HT40_MCS5, target_naj_HT40_MCS6, target_naj_HT40_MCS7, \
+        target_naj_VHT20_MCS0, target_naj_VHT20_MCS1, target_naj_VHT20_MCS2, target_naj_VHT20_MCS3, target_naj_VHT20_MCS4, \
+        target_naj_VHT20_MCS5, target_naj_VHT20_MCS6, target_naj_VHT20_MCS7, target_naj_VHT20_MCS8, target_naj_VHT40_MCS0, \
+        target_naj_VHT40_MCS1, target_naj_VHT40_MCS2, target_naj_VHT40_MCS3, target_naj_VHT40_MCS4, target_naj_VHT40_MCS5, \
+        target_naj_VHT40_MCS6, target_naj_VHT40_MCS7, target_naj_VHT40_MCS8, target_naj_VHT40_MCS9, target_naj_VHT80_MCS0, \
+        target_naj_VHT80_MCS1, target_naj_VHT80_MCS2, target_naj_VHT80_MCS3, target_naj_VHT80_MCS4, target_naj_VHT80_MCS5, \
+        target_naj_VHT80_MCS6, target_naj_VHT80_MCS7, target_naj_VHT80_MCS8, target_naj_VHT80_MCS9, \
+        target_naj_VHT160_MCS0, target_naj_VHT160_MCS1, target_naj_VHT160_MCS2, target_naj_VHT160_MCS3, \
+        target_naj_VHT160_MCS4, target_naj_VHT160_MCS5, target_naj_VHT160_MCS6, target_naj_VHT160_MCS7, \
+        target_naj_VHT160_MCS8, target_naj_VHT160_MCS9, target_naj_HE20_MCS0, target_naj_HE20_MCS1, target_naj_HE20_MCS2, \
+        target_naj_HE20_MCS3, target_naj_HE20_MCS4, target_naj_HE20_MCS5, \
+        target_naj_HE20_MCS6, target_naj_HE20_MCS7, target_naj_HE20_MCS8, target_naj_HE20_MCS9, target_naj_HE20_MCS10, \
+        target_naj_HE20_MCS11, target_naj_HE40_MCS0, target_naj_HE40_MCS1, target_naj_HE40_MCS2, target_naj_HE40_MCS3, \
+        target_naj_HE40_MCS4, target_naj_HE40_MCS5, target_naj_HE40_MCS6, target_naj_HE40_MCS7, target_naj_HE40_MCS8, \
+        target_naj_HE40_MCS9, target_naj_HE40_MCS10, target_naj_HE40_MCS11, target_naj_HE80_MCS0, target_naj_HE80_MCS1, \
+        target_naj_HE80_MCS2, target_naj_HE80_MCS3, target_naj_HE80_MCS4, target_naj_HE80_MCS5, target_naj_HE80_MCS6, \
+        target_naj_HE80_MCS7, target_naj_HE80_MCS8, target_naj_HE80_MCS9, target_naj_HE80_MCS10, target_naj_HE80_MCS11, \
+        target_naj_HE160_MCS0, target_naj_HE160_MCS1, target_naj_HE160_MCS2, target_naj_HE160_MCS3, target_naj_HE160_MCS4, \
+        target_naj_HE160_MCS5, target_naj_HE160_MCS6, target_naj_HE160_MCS7, target_naj_HE160_MCS8, target_naj_HE160_MCS9, \
+        target_naj_HE160_MCS10, target_naj_HE160_MCS11 = [None] * 115
+
+    # report lable
+    gen_tx_report = gen_txmax_report = gen_rx_report = gen_rxdynamic_report = gen_aj_report = gen_naj_report = \
+        gen_txmimo_report = 1
+
+    # connect equipments and dut
+    try:
+        iq_wanted = IQxel(IQ_IP)
+    except Exception as err:
+        logger.info(err)
+        iq_wanted = None
+        logger.info(Fore.RED + 'IQ connect fail!' + Style.RESET_ALL)
+        exit(1)
+    else:
+        mw_iq = iq_wanted.read_idn
+        iq_wanted.set_pathloss(PATHLOSS_WANGTED)
+        logger.info('IQ connected!')
+    try:
+        iq_interfere = IQxel(IQ_IP_INTERFERE)
+    except Exception as err:
+        logger.info(err)
+        iq_interfere = None
+        logger.info(Fore.RED + 'INTERFERE IQ connect fail!' + Style.RESET_ALL)
+    else:
+        mw_iq_inter = iq_interfere.read_idn
+        iq_interfere.set_pathloss(PATHLOSS_INTERFERE)
+        logger.info('INTERFERE IQ connected!')
+        
+    # TEST FLOW
+    filename = 'TEST_FLOW.txt'
+    f = open(filename)
+    result = list()
+    for line in f.readlines():
+        # logger.info(len(line))
+        if len(line) < 3 or line.startswith('//') or line.isspace():
+            continue
+        else:
+            line = line.strip()
+            line = line.split()
+            # logger.info(line)
+            # logger.info('Channel:',line[1],'Rate:',line[2],'Chain:',line[3])
+            item = line[0]
+            item = re.sub('IQ_WIFI_TEST_', '', item)
+            logger.debug(item)
+            channel = line[1]
+            rate = line[2]
+            logger.debug(rate)
+            chain = line[3]
+            if item == 'RX':
+                start = int(line[4])
+                stop = int(line[5])
+             # mode,bw,rates
+            if rate == '1M' or rate == '2M' or rate == '5.5M' or rate == '11M':
+                mode = '11b'
+                bw = '20'
+                rates = re.sub('M', '', rate)
+                logger.debug(rates)
+                rates = re.sub('\.', '_', rates)
+                logger.debug(rates)
+                per_spec = 0.08
+            elif rate == '6M' or rate == '9M' or rate == '12M' or rate == '18M' \
+                    or rate == '24M' or rate == '36M' or rate == '48M' or rate == '54M':
+                if int(channel) < 5000:
+                    mode = '11g'
+                else:
+                    mode = '11a'
+                bw = '20'
+                rates = re.sub('M', '', rate)
+                per_spec = 0.1
+            elif rate == 'HT20-MCS0' or rate == 'HT20-MCS1' or rate == 'HT20-MCS2' or rate == 'HT20-MCS3' \
+                    or rate == 'HT20-MCS4' or rate == 'HT20-MCS5' or rate == 'HT20-MCS6' or rate == 'HT20-MCS7':
+                mode = '11n'
+                bw = '20'
+                rates = re.sub('HT20-MCS', '', rate)
+                per_spec = 0.1
+            elif rate == 'HT40-MCS0' or rate == 'HT40-MCS1' or rate == 'HT40-MCS2' or rate == 'HT40-MCS3' \
+                    or rate == 'HT40-MCS4' or rate == 'HT40-MCS5' or rate == 'HT40-MCS6' or rate == 'HT40-MCS7':
+                mode = '11n'
+                bw = '40'
+                rates = re.sub('HT40-MCS', '', rate)
+                per_spec = 0.1
+                # channel = int(channel) - 10
+            elif rate == 'VHT20-MCS0' or rate == 'VHT20-MCS1' or rate == 'VHT20-MCS2' or rate == 'VHT20-MCS3' \
+                    or rate == 'VHT20-MCS4' or rate == 'VHT20-MCS5' or rate == 'VHT20-MCS6' or rate == 'VHT20-MCS7' or \
+                    rate == 'VHT20-MCS8':
+                mode = '11ac'
+                bw = '20'
+                rates = re.sub('VHT20-MCS', '', rate)
+                per_spec = 0.1
+            elif rate == 'VHT40-MCS0' or rate == 'VHT40-MCS1' or rate == 'VHT40-MCS2' or rate == 'VHT40-MCS3' \
+                    or rate == 'VHT40-MCS4' or rate == 'VHT40-MCS5' or rate == 'VHT40-MCS6' or rate == 'VHT40-MCS7' or \
+                    rate == 'VHT40-MCS8' or rate == 'VHT40-MCS9':
+                mode = '11ac'
+                bw = '40'
+                rates = re.sub('VHT40-MCS', '', rate)
+                per_spec = 0.1
+                # channel = int(channel) - 10
+            elif rate == 'VHT80-MCS0' or rate == 'VHT80-MCS1' or rate == 'VHT80-MCS2' or rate == 'VHT80-MCS3' \
+                    or rate == 'VHT80-MCS4' or rate == 'VHT80-MCS5' or rate == 'VHT80-MCS6' or rate == 'VHT80-MCS7' or \
+                    rate == 'VHT80-MCS8' or rate == 'VHT80-MCS9':
+                mode = '11ac'
+                bw = '80'
+                rates = re.sub('VHT80-MCS', '', rate)
+                per_spec = 0.1
+            elif rate == 'VHT160-MCS0' or rate == 'VHT160-MCS1' or rate == 'VHT160-MCS2' or rate == 'VHT160-MCS3' \
+                    or rate == 'VHT160-MCS4' or rate == 'VHT160-MCS5' or rate == 'VHT160-MCS6' or rate == 'VHT160-MCS7' or \
+                    rate == 'VHT160-MCS8' or rate == 'VHT160-MCS9':
+                mode = '11ac'
+                bw = '160'
+                rates = re.sub('VHT160-MCS', '', rate)
+                per_spec = 0.1
+            elif rate == 'HE20-MCS0' or rate == 'HE20-MCS1' or rate == 'HE20-MCS2' or rate == 'HE20-MCS3' \
+                    or rate == 'HE20-MCS4' or rate == 'HE20-MCS5' or rate == 'HE20-MCS6' or rate == 'HE20-MCS7' or \
+                    rate == 'HE20-MCS8' or rate == 'HE20-MCS9' or rate == 'HE20-MCS10' or rate == 'HE20-MCS11':
+                mode = '11ax'
+                bw = '20'
+                rates = re.sub('HE20-MCS', '', rate)
+                per_spec = 0.1
+            elif rate == 'HE40-MCS0' or rate == 'HE40-MCS1' or rate == 'HE40-MCS2' or rate == 'HE40-MCS3' \
+                    or rate == 'HE40-MCS4' or rate == 'HE40-MCS5' or rate == 'HE40-MCS6' or rate == 'HE40-MCS7' or \
+                    rate == 'HE40-MCS8' or rate == 'HE40-MCS9' or rate == 'HE40-MCS10' or rate == 'HE40-MCS11':
+                mode = '11ax'
+                bw = '40'
+                rates = re.sub('HE40-MCS', '', rate)
+                per_spec = 0.1
+                # channel = int(channel) - 10
+            elif rate == 'HE80-MCS0' or rate == 'HE80-MCS1' or rate == 'HE80-MCS2' or rate == 'HE80-MCS3' \
+                    or rate == 'HE80-MCS4' or rate == 'HE80-MCS5' or rate == 'HE80-MCS6' or rate == 'HE80-MCS7' or \
+                    rate == 'HE80-MCS8' or rate == 'HE80-MCS9' or rate == 'HE80-MCS10' or rate == 'HE80-MCS11':
+                mode = '11ax'
+                bw = '80'
+                rates = re.sub('HE80-MCS', '', rate)
+                per_spec = 0.1
+            elif rate == 'HE160-MCS0' or rate == 'HE160-MCS1' or rate == 'HE160-MCS2' or rate == 'HE160-MCS3' \
+                    or rate == 'HE160-MCS4' or rate == 'HE160-MCS5' or rate == 'HE160-MCS6' or rate == 'HE160-MCS7' or \
+                    rate == 'HE160-MCS8' or rate == 'HE160-MCS9' or rate == 'HE160-MCS10' or rate == 'HE160-MCS11':
+                mode = '11ax'
+                bw = '160'
+                rates = re.sub('HE160-MCS', '', rate)
+                per_spec = 0.1
+            # chain
+            chain = re.sub('CHAIN', '', chain)
+            path = chain
+            # set chain pathloss
+            # print(type(chain),chain)
+            sign=2
+            if int(channel) < 5000:
+                # INIT SPEC
+                # 2.4g
+                sign = 1
+                spec_file_2g = load_workbook('./spec_2g.xlsx')
+                # logger.info(spec_file.sheetnames)
+                sheet_2g = spec_file_2g['Sheet1']
+                rows_2g = []
+                ratelist_2g = ['1M', '2M', '5_5M', '11M', '6M', '9M', '12M', '18M', '24M', '36M', '48M', '54M',
+                               'HT20_MCS0', 'HT20_MCS1', 'HT20_MCS2', 'HT20_MCS3', 'HT20_MCS4', 'HT20_MCS5',
+                               'HT20_MCS6', 'HT20_MCS7', 'HT40_MCS0', 'HT40_MCS1', 'HT40_MCS2', 'HT40_MCS3',
+                               'HT40_MCS4', 'HT40_MCS5', 'HT40_MCS6', 'HT40_MCS7', 'VHT20_MCS0', 'VHT20_MCS1',
+                               'VHT20_MCS2', 'VHT20_MCS3', 'VHT20_MCS4', 'VHT20_MCS5', 'VHT20_MCS6', 'VHT20_MCS7',
+                               'VHT20_MCS8', 'VHT40_MCS0', 'VHT40_MCS1', 'VHT40_MCS2', 'VHT40_MCS3', 'VHT40_MCS4',
+                               'VHT40_MCS5', 'VHT40_MCS6', 'VHT40_MCS7', 'VHT40_MCS8', 'VHT40_MCS9', 'HE20_MCS0',
+                               'HE20_MCS1', 'HE20_MCS2', 'HE20_MCS3', 'HE20_MCS4', 'HE20_MCS5', 'HE20_MCS6',
+                               'HE20_MCS7', 'HE20_MCS8', 'HE20_MCS9', 'HE20_MCS10', 'HE20_MCS11', 'HE40_MCS0',
+                               'HE40_MCS1', 'HE40_MCS2', 'HE40_MCS3', 'HE40_MCS4', 'HE40_MCS5', 'HE40_MCS6',
+                               'HE40_MCS7', 'HE40_MCS8', 'HE40_MCS9', 'HE40_MCS10', 'HE40_MCS11']
+
+                for row_2g in sheet_2g:
+                    rows_2g.append(row_2g)
+                    # logger.info(rows)
+                for r in range(sheet_2g.max_row):
+                    for c in range(sheet_2g.max_column):
+                        # logger.info(rows[r][c].value)
+                        rows_2g[r][c].value = str(rows_2g[r][c].value).strip()
+                        rs = r + 1
+                        cs = c + 1
+                        if rows_2g[r][c].value == 'POWER_ACCURACY':
+                            spec_pwr = abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'Power_Gain_Index':
+                            gain_24 = abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'EVM_MARGIN':
+                            evm_margin = abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'Symbol_Clock_Error':
+                            spec_symbol_clock_error = abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'XCAP':
+                            xcap = abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'LO_Leakage':
+                            spec_lo_leakage = -abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'MASK':
+                            spec_mask = abs(rows_2g[r][cs].value)
+                        elif rows_2g[r][c].value == 'OBW_20M':
+                            spec_obw_20M = rows_2g[r][cs].value
+                        elif rows_2g[r][c].value == 'OBW_40M':
+                            spec_obw_40M = rows_2g[r][cs].value
+                        for x in ratelist_2g:
+                            if rows_2g[r][c].value == x + '_power':
+                                exec('target_pwr_%s=%d' %
+                                     (x, rows_2g[rs][c].value))
+                                break
+                        for i in ratelist_2g:
+                            if rows_2g[r][c].value == i + '_EVM':
+                                exec('target_EVM_%s=%d' %
+                                     (i, rows_2g[rs][c].value))
+                                break
+                        for j in ratelist_2g:
+                            if rows_2g[r][c].value == j + '_sens':
+                                exec('target_sens_%s=%d' %
+                                     (j, rows_2g[rs][c].value))
+                                break
+                        for y in ratelist_2g:
+                            if rows_2g[r][c].value == y + '_aj':
+                                exec('target_aj_%s=%d' %
+                                     (y, rows_2g[rs][c].value))
+                                break
+                        for k in ratelist_2g:
+                            if rows_2g[r][c].value == k + '_naj':
+                                exec('target_naj_%s=%d' %
+                                     (k, rows_2g[rs][c].value))
+                                break
+                        for l in ratelist_2g:
+                            if rows_2g[r][c].value == l + '_MAX':
+                                exec('target_MAX_%s=%d' %
+                                     (l, rows_2g[rs][c].value))
+                                break
+                        spec_obw_80M = spec_obw_160M = None
+            else:
+                # 5g
+                try:
+                    if sign == 1:
+                        time.sleep(10)
+                        sign += 1
+                finally:
+                    sign = 2
+
+                spec_file_5g = load_workbook('./spec_5g.xlsx')
+                # logger.info(spec_file.sheetnames)
+                sheet_5g = spec_file_5g['Sheet1']
+                rows_5g = []
+                ratelist_5g = ['6M', '9M', '12M', '18M', '24M', '36M', '48M', '54M', 'HT20_MCS0', 'HT20_MCS1',
+                               'HT20_MCS2', 'HT20_MCS3', 'HT20_MCS4', 'HT20_MCS5', 'HT20_MCS6', 'HT20_MCS7',
+                               'HT40_MCS0', 'HT40_MCS1', 'HT40_MCS2', 'HT40_MCS3', 'HT40_MCS4', 'HT40_MCS5',
+                               'HT40_MCS6', 'HT40_MCS7', 'VHT20_MCS0', 'VHT20_MCS1', 'VHT20_MCS2', 'VHT20_MCS3',
+                               'VHT20_MCS4', 'VHT20_MCS5', 'VHT20_MCS6', 'VHT20_MCS7', 'VHT20_MCS8', 'VHT40_MCS0',
+                               'VHT40_MCS1', 'VHT40_MCS2', 'VHT40_MCS3', 'VHT40_MCS4', 'VHT40_MCS5', 'VHT40_MCS6',
+                               'VHT40_MCS7', 'VHT40_MCS8', 'VHT40_MCS9', 'VHT80_MCS0', 'VHT80_MCS1', 'VHT80_MCS2',
+                               'VHT80_MCS3', 'VHT80_MCS4', 'VHT80_MCS5', 'VHT80_MCS6', 'VHT80_MCS7', 'VHT80_MCS8',
+                               'VHT80_MCS9', 'VHT160_MCS0', 'VHT160_MCS1', 'VHT160_MCS2',
+                               'VHT160_MCS3', 'VHT160_MCS4', 'VHT160_MCS5', 'VHT160_MCS6', 'VHT160_MCS7', 'VHT160_MCS8',
+                               'VHT160_MCS9', 'HE20_MCS0', 'HE20_MCS1', 'HE20_MCS2', 'HE20_MCS3', 'HE20_MCS4',
+                               'HE20_MCS5', 'HE20_MCS6', 'HE20_MCS7', 'HE20_MCS8', 'HE20_MCS9', 'HE20_MCS10',
+                               'HE20_MCS11', 'HE40_MCS0', 'HE40_MCS1', 'HE40_MCS2', 'HE40_MCS3', 'HE40_MCS4',
+                               'HE40_MCS5', 'HE40_MCS6', 'HE40_MCS7', 'HE40_MCS8', 'HE40_MCS9', 'HE40_MCS10',
+                               'HE40_MCS11', 'HE80_MCS0', 'HE80_MCS1', 'HE80_MCS2', 'HE80_MCS3', 'HE80_MCS4',
+                               'HE80_MCS5', 'HE80_MCS6', 'HE80_MCS7', 'HE80_MCS8', 'HE80_MCS9', 'HE80_MCS10',
+                               'HE80_MCS11', 'HE160_MCS0', 'HE160_MCS1', 'HE160_MCS2', 'HE160_MCS3', 'HE160_MCS4',
+                               'HE160_MCS5', 'HE160_MCS6', 'HE160_MCS7', 'HE160_MCS8', 'HE160_MCS9', 'HE160_MCS10',
+                               'HE160_MCS11']
+                for row_5g in sheet_5g:
+                    rows_5g.append(row_5g)
+                    # logger.info(rows)
+                for rr in range(sheet_5g.max_row):
+                    for cc in range(sheet_5g.max_column):
+                        # logger.info(rows[r][c].value)
+                        rows_5g[rr][cc].value = str(
+                            rows_5g[rr][cc].value).strip()
+                        rrs = rr + 1
+                        ccs = cc + 1
+                        if rows_5g[rr][cc].value == 'POWER_ACCURACY':
+                            spec_pwr = abs(rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'Power_Gain_Index':
+                            gain_5 = abs(rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'EVM_MARGIN':
+                            evm_margin = abs(rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'Symbol_Clock_Error':
+                            spec_symbol_clock_error = abs(
+                                rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'XCAP':
+                            xcap = abs(rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'LO_Leakage':
+                            spec_lo_leakage = -abs(rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'MASK':
+                            spec_mask = abs(rows_5g[rr][ccs].value)
+                        elif rows_5g[rr][cc].value == 'OBW_20M':
+                            spec_obw_20M = rows_5g[rr][ccs].value
+                        elif rows_5g[rr][cc].value == 'OBW_40M':
+                            spec_obw_40M = rows_5g[rr][ccs].value
+                        elif rows_5g[rr][cc].value == 'OBW_80M':
+                            spec_obw_80M = rows_5g[rr][ccs].value
+                        elif rows_5g[rr][cc].value == 'OBW_160M':
+                            spec_obw_160M = rows_5g[rr][ccs].value
+                        for xx in ratelist_5g:
+                            if rows_5g[rr][cc].value == xx + '_power':
+                                exec('target_pwr_%s=%d' %
+                                     (xx, rows_5g[rrs][cc].value))
+                                break
+                        for ii in ratelist_5g:
+                            if rows_5g[rr][cc].value == ii + '_EVM':
+                                exec('target_EVM_%s=%d' %
+                                     (ii, rows_5g[rrs][cc].value))
+                                break
+                        for jj in ratelist_5g:
+                            if rows_5g[rr][cc].value == jj + '_sens':
+                                exec('target_sens_%s=%d' %
+                                     (jj, rows_5g[rrs][cc].value))
+                                break
+                        for yy in ratelist_5g:
+                            if rows_5g[rr][cc].value == yy + '_aj':
+                                exec('target_aj_%s=%d' %
+                                     (yy, rows_5g[rrs][cc].value))
+                                break
+                        for kk in ratelist_5g:
+                            if rows_5g[rr][cc].value == kk + '_naj':
+                                exec('target_naj_%s=%d' %
+                                     (kk, rows_5g[rrs][cc].value))
+                                break
+                        for ll in ratelist_5g:
+                            if rows_5g[rr][cc].value == ll + '_MAX':
+                                exec('target_MAX_%s=%d' %
+                                     (ll, rows_5g[rrs][cc].value))
+                                break
+            logger.info(
+                '*************************************************************')
+            logger.info('Mode: ' + mode + ' Channel: ' + channel +
+                        ' BW: ' + bw + ' Rate: ' + rate + ' Chain: ' + chain)
+            logger.debug(rates)
+            if iq_wanted is not None:
+                iq_wanted.use_pathloss(mw_iq, chain)
+                logger.debug('Set pathloss')
+            if iq_interfere is not None:
+                iq_interfere.use_pathloss(mw_iq_inter, chain)
+            while True:
+                time.sleep(10)
+                if item == 'TX':
+                    if gen_tx_report == 1:
+                        # GEN REPORT title
+                        tx_result_name = sn + '_' + 'TX_Result' + '_' + now_time + '.csv'
+                        with open('./Result/' + tx_result_name, 'w', newline='') as f:
+                            writer = csv.writer(f)
+                            writer.writerow(['FREQ', 'DATA_RATE', 'CHAIN', 'TX_POWER', 'POWER', 'GAIN', 'LIMIT',
+                                            'RESULT', 'EVM', 'LIMIT', 'RESULT', 'FREQ_ERROR', 'LIMIT', 'RESULT',
+                                            'LOLEAKAGE', 'LIMIT', 'RESULT', 'OBW', 'LIMIT', 'RESULT',
+                                            'MASK', 'LIMIT', 'RESULT', 'FLATNESS', 'LIMIT', 'RESULT',
+                                            'RAMPONTIME', 'LIMIT', 'RESULT', 'RAMPOFFTIME', 'LIMIT', 'RESULT'])
+                        with open('./log/' + 'log_' + tx_result_name, 'w', newline='') as f:
+                            writer = csv.writer(f)
+                            writer.writerow(['FREQ', 'DATA_RATE', 'CHAIN', 'TX_POWER', 'POWER', 'GAIN', 'LIMIT',
+                                            'RESULT', 'EVM', 'LIMIT', 'RESULT', 'FREQ_ERROR', 'LIMIT', 'RESULT',
+                                            'LOLEAKAGE', 'LIMIT', 'RESULT', 'OBW', 'LIMIT', 'RESULT',
+                                            'MASK', 'LIMIT', 'RESULT', 'FLATNESS', 'LIMIT', 'RESULT',
+                                            'RAMPONTIME', 'LIMIT', 'RESULT', 'RAMPOFFTIME', 'LIMIT', 'RESULT'])
+                        gen_tx_report += 1
+                    avg_power = avg_evm = symbol_clock_error = lo_leakage = obw = mask = flatness = ramp_on_time = ramp_off_time = 0.0
+                    adjust_result = result_evm = result_symbol_clock_error = result_lo_leakage = result_mask = \
+                        result_flasness = 'Pass'
+                    # gain = dt.get_paras()
+                    rate_t = re.sub('-', '_', rate)
+                    rate_t = re.sub('\.', '_', rate_t)
+                    targetpower = eval('target_pwr_' + rate_t)
+                    if len(line) > 4:
+                        targetpower = float(line[4])
+                    else:
+                        targetpower = float(targetpower)
+                    gain = int(float(targetpower)*2)
+                    power_accuracy_left = float(
+                        targetpower) - float(spec_pwr) + float(accuracy_limit_left)
+                    power_accuracy_right = float(
+                        targetpower) + float(spec_pwr) - float(accuracy_limit_right)
+                    max_power = float(targetpower + spec_pwr)
+                    logger.debug(
+                        'Power accuracy: ' + str(power_accuracy_left) + '|' + str(power_accuracy_right))
+                    # logger.info(power_accuracy_left, power_accuracy_right)
+                    spec_evm = eval('target_EVM_' + rate_t)
+                    # get RESULT
+                    iq_wanted.vsa(mw_iq, mode, bw, rates, channel, targetpower)
+                    iq_wanted.analysis(mode, rates)
+                    avg_power, result_pwr = iq_wanted.get_power(
+                        '1', targetpower, spec_pwr)
+                    avg_evm, result_evm = iq_wanted.get_evm(
+                        mode, spec_evm, evm_margin)
+                    symbol_clock_error, result_symbol_clock_error = iq_wanted.get_ppm(
+                        mode, spec_symbol_clock_error)
+                    lo_leakage, result_lo_leakage = iq_wanted.get_lo_leakage(
+                        mode, spec_lo_leakage)
+                    obw, spec_obw, result_obw = iq_wanted.get_obw(
+                        bw, spec_obw_20M, spec_obw_40M, spec_obw_80M, spec_obw_160M)
+                    mask, result_mask = iq_wanted.get_mask(spec_mask)
+                    flatness, spec_flatness, result_flatness = iq_wanted.get_flatness(
+                        mode)
+                    ramp_on_time, result_ramp_on_time, ramp_off_time, result_ramp_off_time = iq_wanted.get_ramp_time(
+                        mode)
+                    if mode == '11b':
+                        spec_ramp_on_time = spec_ramp_off_time = 2.0
+                    else:
+                        spec_ramp_on_time = spec_ramp_off_time = 'NA'
+                    with open('./Result/' + tx_result_name, 'a+', newline='') as write_tx_result:
+                        writer_file = csv.writer(write_tx_result)
+                        writer_file.writerow([channel, rate, chain, targetpower, avg_power, gain, spec_pwr, result_pwr,
+                                            avg_evm, spec_evm, result_evm, symbol_clock_error, spec_symbol_clock_error,
+                                            result_symbol_clock_error, lo_leakage, spec_lo_leakage, result_lo_leakage, obw,
+                                            spec_obw, result_obw, mask, spec_mask, result_mask, flatness, spec_flatness,
+                                            result_flatness, ramp_on_time, spec_ramp_on_time, result_ramp_on_time,
+                                            ramp_off_time, spec_ramp_off_time, result_ramp_off_time])
+
+    if iq_wanted is not None:
+        iq_wanted.close()
+    if iq_interfere is not None:
+        iq_interfere.close()
